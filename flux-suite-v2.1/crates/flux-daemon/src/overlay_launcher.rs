@@ -24,7 +24,10 @@ impl OverlayProcessController {
         let mut exe_path = std::env::current_exe()?;
         exe_path.set_file_name("flux-overlay.exe");
         if exe_path.exists() {
+            println!("[flux-overlay] Spawning slim bar: {}", exe_path.display());
             self.child = Some(Command::new(&exe_path).arg("--slim").spawn()?);
+        } else {
+            eprintln!("[flux-overlay] Missing binary: {}", exe_path.display());
         }
         Ok(())
     }

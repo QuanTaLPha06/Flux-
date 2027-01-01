@@ -53,7 +53,10 @@ impl HotkeyManager {
         for (id, mods, vk, label) in bindings {
             let ok = unsafe { RegisterHotKey(hwnd, id, HOT_KEY_MODIFIERS(mods.0), vk) };
             match ok {
-                Ok(()) => registered.push(id),
+                Ok(()) => {
+                    println!("[flux-hotkeys] Registered {label} (id={id})");
+                    registered.push(id);
+                }
                 Err(e) => eprintln!("[flux-hotkeys] Warning: could not bind {label}: {e}"),
             }
         }
@@ -78,7 +81,7 @@ impl HotkeyManager {
             if ret.0 <= 0 {
                 break;
             }
-            if msg.message == WM_HOTKEY && msg.hwnd.0.is_null() {
+            if msg.message == WM_HOTKEY {
                 let cmd = match msg.wParam.0 as i32 {
                     ID_SAVE_REPLAY => Some(DaemonCommand::SaveReplay),
                     ID_TOGGLE_RECORD => Some(DaemonCommand::ToggleRecording),
@@ -91,6 +94,7 @@ impl HotkeyManager {
                     _ => None,
                 };
                 if let Some(c) = cmd {
+                    println!("[flux-hotkeys] Triggered {:?}", c);
                     let _ = tx.try_send(c);
                     if matches!(c, DaemonCommand::Quit) {
                         break;

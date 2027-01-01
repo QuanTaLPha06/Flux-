@@ -654,6 +654,7 @@ fn apply_window_mode(hwnd: HWND, mode: UiMode, dpi: u32) {
                     SWP_FRAMECHANGED,
                 );
                 let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = SetForegroundWindow(hwnd);
             }
         }
         let _ = InvalidateRect(hwnd, None, true);
@@ -879,15 +880,15 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
             draw_btn(mem_dc, &mut hits, ButtonId::SwitchMode(UiMode::Settings), RECT { left: tx, top: ty, right: tx + s(90, dpi), bottom: ty + th }, "Settings", if mode == UiMode::Settings { COL_BLUE } else { COL_CARD }, if mode == UiMode::Settings { COL_BLUE_HOVER } else { COL_BTN_HOVER }, hover, s(5, dpi));
             tx += s(104, dpi);
 
-            // Live timer pills
+            // Live status pills (no ticking timer on recording — controlled strictly by Start/Stop)
             SelectObject(mem_dc, f_sm);
             let pill_h = s(24, dpi);
             let pill_y = (hdr_h - pill_h) / 2;
             let live_lbl = if live { format!("LIVE {}", fmt_hms(live_secs)) } else { "STREAM OFF".into() };
-            let rec_lbl = if rec { format!("REC {}", fmt_hms(rec_secs)) } else { "REC OFF".into() };
+            let rec_lbl = if rec { "RECORDING" } else { "REC OFF" };
             for (txt, col, w_px) in [
                 (live_lbl.as_str(), if live { COL_RED } else { COL_CARD }, 110),
-                (rec_lbl.as_str(), if rec { COL_RED } else { COL_CARD }, 104),
+                (rec_lbl, if rec { COL_RED } else { COL_CARD }, 104),
                 (if rep_on { "REPLAY ON" } else { "REPLAY OFF" }, if rep_on { COL_GREEN } else { COL_CARD }, 96),
             ] {
                 let pw = s(w_px, dpi);
@@ -1626,7 +1627,7 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
                 format!(
                     "  LIVE: {}   |   REC: {}   |   CPU: {:.2}%   |   WS: {:.1} MB (Priv: {:.1} MB)   |   {} fps @ {:.1} Mbps   |   Dropped: {}   |   Disk: {:.1} GB free",
                     if live { fmt_hms(live_secs) } else { "OFF".into() },
-                    if rec { fmt_hms(rec_secs) } else { "OFF".into() },
+                    if rec { "ON" } else { "OFF" },
                     cpu_pct,
                     ws_mb,
                     priv_mb,
