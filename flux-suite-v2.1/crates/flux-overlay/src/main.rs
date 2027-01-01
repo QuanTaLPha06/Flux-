@@ -9,15 +9,16 @@ use flux_protocol::{
     OverlayAnchor, SceneConfig, SourceItem, SourceKind, StreamPlatform, StreamTargetConfig,
 };
 use preview_reader::PreviewReader;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{mpsc, Arc, Mutex};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
     InvalidateRect, Rectangle, RoundRect, SelectObject, SetBkMode, SetTextColor, DRAW_TEXT_FORMAT,
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC,
-    PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    HBITMAP, HBRUSH, HDC, HFONT, HPEN, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -32,19 +33,20 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, FindWindowW, GetClientRect, GetMessageW,
-    GetSystemMetrics, LoadIconW, PostQuitMessage, RegisterClassW, SendMessageW,
-    SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, GWL_STYLE, HTCAPTION, HWND_NOTOPMOST, HWND_TOPMOST, IDI_APPLICATION,
-    MSG, SM_CXSCREEN, SM_CYSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SW_MAXIMIZE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_NCLBUTTONDOWN, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
+    GetSystemMetrics, LoadCursorW, LoadIconW, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos,
+    ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, GWL_STYLE, HTCAPTION, HWND_NOTOPMOST,
+    HWND_TOPMOST, IDC_ARROW, IDC_HAND, IDC_IBEAM, IDI_APPLICATION, MSG, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SW_MAXIMIZE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, WM_APP,
+    WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_SETCURSOR, WM_SIZE, WM_TIMER, WNDCLASSW, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP,
 };
 
 const WM_MOUSELEAVE: u32 = 0x02A3;
+const WM_APP_IPC_UPDATE: u32 = WM_APP + 10;
 const CF_UNICODETEXT: u32 = 13;
-const TIMER_STATUS: usize = 1;  // 100 ms (live audio meter + REC/LIVE timers)
-const TIMER_PREVIEW: usize = 2; // 50 ms (<=20 fps shared-memory preview)
+const TIMER_PREVIEW: usize = 2; // 50 ms shared-memory sequence poll (only repaints on new frame)
 
 // Crisp OBS Studio flat dark palette (Win32 BGR COLORREF)
 const COL_BG: u32 = 0x00181818;         // #181818 backdrop
@@ -131,10 +133,91 @@ struct HitBox {
     rect: RECT,
 }
 
+struct RenderCache {
+    mem_dc: HDC,
+    mem_bmp: HBITMAP,
+    old_bmp: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    w: i32,
+    h: i32,
+    dpi: u32,
+    f_sm: HFONT,
+    f_md: HFONT,
+    f_lg: HFONT,
+    f_xl: HFONT,
+    brushes: HashMap<u32, HBRUSH>,
+    pens: HashMap<u32, HPEN>,
+}
+
+unsafe impl Send for RenderCache {}
+
+impl RenderCache {
+    fn new() -> Self {
+        Self {
+            mem_dc: HDC::default(),
+            mem_bmp: HBITMAP::default(),
+            old_bmp: windows::Win32::Graphics::Gdi::HGDIOBJ::default(),
+            w: 0,
+            h: 0,
+            dpi: 0,
+            f_sm: HFONT::default(),
+            f_md: HFONT::default(),
+            f_lg: HFONT::default(),
+            f_xl: HFONT::default(),
+            brushes: HashMap::with_capacity(24),
+            pens: HashMap::with_capacity(16),
+        }
+    }
+
+    unsafe fn ensure_target(&mut self, hdc_screen: HDC, w: i32, h: i32, dpi: u32) {
+        if self.mem_dc.0.is_null() {
+            self.mem_dc = CreateCompatibleDC(hdc_screen);
+            SetBkMode(self.mem_dc, TRANSPARENT);
+        }
+        if self.w != w || self.h != h || self.mem_bmp.0.is_null() {
+            if !self.mem_bmp.0.is_null() {
+                SelectObject(self.mem_dc, self.old_bmp);
+                let _ = DeleteObject(self.mem_bmp);
+            }
+            self.mem_bmp = CreateCompatibleBitmap(hdc_screen, w, h);
+            self.old_bmp = SelectObject(self.mem_dc, self.mem_bmp);
+            self.w = w;
+            self.h = h;
+        }
+        if self.dpi != dpi || self.f_sm.0.is_null() {
+            for f in [self.f_sm, self.f_md, self.f_lg, self.f_xl] {
+                if !f.0.is_null() {
+                    let _ = DeleteObject(f);
+                }
+            }
+            // Negative height = exact character em height (crisp ClearType on Windows 11 HiDPI)
+            self.f_sm = CreateFontW(-s(12, dpi), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, w!("Segoe UI"));
+            self.f_md = CreateFontW(-s(13, dpi), 0, 0, 0, 500, 0, 0, 0, 0, 0, 0, 5, 0, w!("Segoe UI"));
+            self.f_lg = CreateFontW(-s(16, dpi), 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, w!("Segoe UI"));
+            self.f_xl = CreateFontW(-s(20, dpi), 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, w!("Segoe UI"));
+            self.dpi = dpi;
+        }
+    }
+
+    unsafe fn brush(&mut self, col: u32) -> HBRUSH {
+        *self.brushes.entry(col).or_insert_with(|| CreateSolidBrush(COLORREF(col)))
+    }
+
+    unsafe fn pen(&mut self, col: u32) -> HPEN {
+        *self.pens.entry(col).or_insert_with(|| CreatePen(PS_SOLID, 1, COLORREF(col)))
+    }
+}
+
+enum BgJob {
+    Send { req: IpcRequest, toast: Option<String>, refresh_cfg: bool },
+    RefreshConfig,
+    ListSources,
+}
+
 struct UiState {
     mode: UiMode,
     dpi: u32,
     hover: Option<ButtonId>,
+    pressed: Option<ButtonId>,
     tracking_leave: bool,
     status: Option<DaemonStateSnapshot>,
     config: Option<DaemonConfigSnapshot>,
@@ -152,6 +235,9 @@ struct UiState {
 }
 
 static STATE: std::sync::OnceLock<Arc<Mutex<UiState>>> = std::sync::OnceLock::new();
+static IPC_TX: std::sync::OnceLock<mpsc::Sender<BgJob>> = std::sync::OnceLock::new();
+static RENDER_CACHE: std::sync::OnceLock<Mutex<RenderCache>> = std::sync::OnceLock::new();
+static UI_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 fn ui() -> &'static Arc<Mutex<UiState>> {
     STATE.get_or_init(|| {
@@ -159,6 +245,7 @@ fn ui() -> &'static Arc<Mutex<UiState>> {
             mode: UiMode::Studio,
             dpi: 96,
             hover: None,
+            pressed: None,
             tracking_leave: false,
             status: None,
             config: None,
@@ -175,6 +262,19 @@ fn ui() -> &'static Arc<Mutex<UiState>> {
             status_tick: 0,
         }))
     })
+}
+
+fn cache() -> &'static Mutex<RenderCache> {
+    RENDER_CACHE.get_or_init(|| Mutex::new(RenderCache::new()))
+}
+
+fn notify_ui_redraw() {
+    let raw = UI_HWND.load(std::sync::atomic::Ordering::Acquire);
+    if raw != 0 {
+        unsafe {
+            let _ = PostMessageW(HWND(raw as *mut _), WM_APP_IPC_UPDATE, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 fn s(px: i32, dpi: u32) -> i32 {
@@ -194,30 +294,122 @@ fn set_toast(msg: impl Into<String>) {
     }
 }
 
-fn refresh_status() {
-    if let Ok(IpcResponse::Status(st)) = ipc_client::send_request(&IpcRequest::GetStatus) {
-        if let Ok(mut g) = ui().lock() {
-            g.preview_on = st.preview_enabled;
-            g.status = Some(st);
-        }
-    }
+fn start_ipc_worker() {
+    let (tx, rx) = mpsc::channel::<BgJob>();
+    let _ = IPC_TX.set(tx);
+    std::thread::Builder::new()
+        .name("flux-ui-ipc".into())
+        .spawn(move || {
+            // Immediate initial fetch so window opens populated without blocking main thread
+            if let Ok(IpcResponse::Status(st)) = ipc_client::send_request(&IpcRequest::GetStatus) {
+                if let Ok(mut g) = ui().lock() {
+                    g.preview_on = st.preview_enabled;
+                    g.status = Some(st);
+                }
+            }
+            if let Ok(IpcResponse::Config(cfg)) = ipc_client::send_request(&IpcRequest::GetConfig) {
+                if let Ok(mut g) = ui().lock() {
+                    g.config = Some(cfg);
+                }
+            }
+            notify_ui_redraw();
+
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(160)) {
+                    Ok(BgJob::Send { req, toast, refresh_cfg }) => {
+                        match ipc_client::send_request(&req) {
+                            Ok(IpcResponse::Ack { ok: true, message }) => {
+                                set_toast(toast.unwrap_or(message));
+                            }
+                            Ok(IpcResponse::Error { message }) => {
+                                set_toast(format!("Error: {message}"));
+                            }
+                            Err(e) => {
+                                set_toast(format!("Daemon offline: {e}"));
+                            }
+                            _ => {}
+                        }
+                        if refresh_cfg {
+                            if let Ok(IpcResponse::Config(cfg)) = ipc_client::send_request(&IpcRequest::GetConfig) {
+                                if let Ok(mut g) = ui().lock() {
+                                    g.config = Some(cfg);
+                                }
+                            }
+                        }
+                        if let Ok(IpcResponse::Status(st)) = ipc_client::send_request(&IpcRequest::GetStatus) {
+                            if let Ok(mut g) = ui().lock() {
+                                g.preview_on = st.preview_enabled;
+                                g.status = Some(st);
+                            }
+                        }
+                        notify_ui_redraw();
+                    }
+                    Ok(BgJob::RefreshConfig) => {
+                        if let Ok(IpcResponse::Config(cfg)) = ipc_client::send_request(&IpcRequest::GetConfig) {
+                            if let Ok(mut g) = ui().lock() {
+                                g.config = Some(cfg);
+                            }
+                            notify_ui_redraw();
+                        }
+                    }
+                    Ok(BgJob::ListSources) => {
+                        if let Ok(IpcResponse::AvailableSources(es)) =
+                            ipc_client::send_request(&IpcRequest::ListAvailableSources)
+                        {
+                            if let Ok(mut g) = ui().lock() {
+                                g.enum_sources = es;
+                            }
+                            notify_ui_redraw();
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let need_cfg = ui().lock().ok().map(|g| g.config.is_none()).unwrap_or(false);
+                        if need_cfg {
+                            if let Ok(IpcResponse::Config(cfg)) = ipc_client::send_request(&IpcRequest::GetConfig) {
+                                if let Ok(mut g) = ui().lock() {
+                                    g.config = Some(cfg);
+                                }
+                            }
+                        }
+                        if let Ok(IpcResponse::Status(st)) = ipc_client::send_request(&IpcRequest::GetStatus) {
+                            let changed = {
+                                if let Ok(mut g) = ui().lock() {
+                                    let prev_lvl = g.status.as_ref().map(|x| x.desktop_audio_level).unwrap_or(-1.0);
+                                    let prev_rec = g.status.as_ref().map(|x| (x.recording_active, x.recording_secs, x.streaming_active, x.streaming_secs, x.replay_enabled));
+                                    let prev_cpu = g.status.as_ref().map(|x| x.process_cpu_pct.to_bits()).unwrap_or(0);
+                                    let cur_rec = Some((st.recording_active, st.recording_secs, st.streaming_active, st.streaming_secs, st.replay_enabled));
+                                    let did_change = (st.desktop_audio_level - prev_lvl).abs() > 0.015
+                                        || cur_rec != prev_rec
+                                        || st.process_cpu_pct.to_bits() != prev_cpu
+                                        || g.status.is_none();
+                                    g.preview_on = st.preview_enabled;
+                                    g.status = Some(st);
+                                    did_change
+                                } else {
+                                    false
+                                }
+                            };
+                            if changed {
+                                notify_ui_redraw();
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .ok();
 }
 
 fn refresh_config() {
-    if let Ok(IpcResponse::Config(cfg)) = ipc_client::send_request(&IpcRequest::GetConfig) {
-        if let Ok(mut g) = ui().lock() {
-            g.config = Some(cfg);
-        }
+    if let Some(tx) = IPC_TX.get() {
+        let _ = tx.send(BgJob::RefreshConfig);
     }
 }
 
 fn refresh_enum_sources() {
-    if let Ok(IpcResponse::AvailableSources(es)) =
-        ipc_client::send_request(&IpcRequest::ListAvailableSources)
-    {
-        if let Ok(mut g) = ui().lock() {
-            g.enum_sources = es;
-        }
+    if let Some(tx) = IPC_TX.get() {
+        let _ = tx.send(BgJob::ListSources);
     }
 }
 
@@ -278,19 +470,23 @@ fn new_source_id(prefix: &str) -> String {
 }
 
 fn send_req(req: IpcRequest, toast_on_ok: Option<&str>) {
-    match ipc_client::send_request(&req) {
-        Ok(IpcResponse::Ack { ok: true, message }) => {
-            set_toast(toast_on_ok.unwrap_or(&message));
-        }
-        Ok(IpcResponse::Error { message }) => {
-            set_toast(format!("Error: {message}"));
-        }
-        Err(e) => {
-            set_toast(format!("Daemon offline: {e}"));
-        }
-        _ => {}
+    if let Some(tx) = IPC_TX.get() {
+        let _ = tx.send(BgJob::Send {
+            req,
+            toast: toast_on_ok.map(|s| s.to_string()),
+            refresh_cfg: false,
+        });
     }
-    refresh_status();
+}
+
+fn send_req_cfg(req: IpcRequest, toast_on_ok: Option<&str>) {
+    if let Some(tx) = IPC_TX.get() {
+        let _ = tx.send(BgJob::Send {
+            req,
+            toast: toast_on_ok.map(|s| s.to_string()),
+            refresh_cfg: true,
+        });
+    }
 }
 
 fn save_target(idx: usize, t: StreamTargetConfig, toast: &str) {
@@ -300,8 +496,7 @@ fn save_target(idx: usize, t: StreamTargetConfig, toast: &str) {
         ingest_url: t.ingest_url,
         stream_key: t.stream_key,
     };
-    send_req(req, Some(toast));
-    refresh_config();
+    send_req_cfg(req, Some(toast));
 }
 
 fn read_clipboard_text(hwnd: HWND) -> Option<String> {
@@ -362,8 +557,7 @@ fn main() -> Result<()> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
-    refresh_status();
-    refresh_config();
+    start_ipc_worker();
 
     unsafe {
         let hinst = GetModuleHandleW(None)?;
@@ -417,8 +611,8 @@ fn main() -> Result<()> {
         if let Ok(mut g) = ui().lock() {
             g.dpi = dpi;
         }
+        UI_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
         apply_window_mode(hwnd, start_mode, dpi);
-        SetTimer(hwnd, TIMER_STATUS, 100, None);
         SetTimer(hwnd, TIMER_PREVIEW, 50, None);
 
         let mut msg = MSG::default();
@@ -469,39 +663,36 @@ fn apply_window_mode(hwnd: HWND, mode: UiMode, dpi: u32) {
 }
 
 unsafe fn draw_rect(hdc: HDC, r: RECT, fill: u32, border: u32) {
-    let pen = CreatePen(PS_SOLID, 1, COLORREF(border));
-    let brush = CreateSolidBrush(COLORREF(fill));
+    let mut rc = cache().lock().unwrap();
+    let pen = rc.pen(border);
+    let brush = rc.brush(fill);
     let op = SelectObject(hdc, pen);
     let ob = SelectObject(hdc, brush);
     let _ = Rectangle(hdc, r.left, r.top, r.right, r.bottom);
     SelectObject(hdc, op);
     SelectObject(hdc, ob);
-    let _ = DeleteObject(pen);
-    let _ = DeleteObject(brush);
 }
 
 unsafe fn draw_round_rect(hdc: HDC, r: RECT, radius: i32, fill: u32, border: u32) {
-    let pen = CreatePen(PS_SOLID, 1, COLORREF(border));
-    let brush = CreateSolidBrush(COLORREF(fill));
+    let mut rc = cache().lock().unwrap();
+    let pen = rc.pen(border);
+    let brush = rc.brush(fill);
     let op = SelectObject(hdc, pen);
     let ob = SelectObject(hdc, brush);
     let _ = RoundRect(hdc, r.left, r.top, r.right, r.bottom, radius, radius);
     SelectObject(hdc, op);
     SelectObject(hdc, ob);
-    let _ = DeleteObject(pen);
-    let _ = DeleteObject(brush);
 }
 
 unsafe fn draw_dot(hdc: HDC, cx: i32, cy: i32, r: i32, color: u32) {
-    let pen = CreatePen(PS_SOLID, 1, COLORREF(color));
-    let brush = CreateSolidBrush(COLORREF(color));
+    let mut rc = cache().lock().unwrap();
+    let pen = rc.pen(color);
+    let brush = rc.brush(color);
     let op = SelectObject(hdc, pen);
     let ob = SelectObject(hdc, brush);
     let _ = Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
     SelectObject(hdc, op);
     SelectObject(hdc, ob);
-    let _ = DeleteObject(pen);
-    let _ = DeleteObject(brush);
 }
 
 unsafe fn draw_text(hdc: HDC, mut r: RECT, text: &str, color: u32, align: DRAW_TEXT_FORMAT) {
@@ -600,15 +791,6 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
     let cw = (cr.right - cr.left).max(1);
     let ch = (cr.bottom - cr.top).max(1);
 
-    let mem_dc = CreateCompatibleDC(hdc_screen);
-    let mem_bmp = CreateCompatibleBitmap(hdc_screen, cw, ch);
-    let old_bmp = SelectObject(mem_dc, mem_bmp);
-
-    let bg_b = CreateSolidBrush(COLORREF(COL_BG));
-    FillRect(mem_dc, &cr, bg_b);
-    let _ = DeleteObject(bg_b);
-    SetBkMode(mem_dc, TRANSPARENT);
-
     let (mode, dpi, hover, snap, cfg, show_key, editing_target, editing_url, add_open, add_kind, enum_src, toast, prev_on) = {
         let g = ui().lock().unwrap();
         let active_toast = g.toast.as_ref().and_then(|(m, ts)| {
@@ -631,13 +813,17 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
         )
     };
 
-    let f_sm = CreateFontW(s(13, dpi), 0, 0, 0, 400, 0, 0, 0, 0, 0, 0, 5, 0, w!("Segoe UI"));
-    let f_md = CreateFontW(s(15, dpi), 0, 0, 0, 500, 0, 0, 0, 0, 0, 0, 5, 0, w!("Segoe UI"));
-    let f_lg = CreateFontW(s(20, dpi), 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, w!("Segoe UI"));
-    let f_xl = CreateFontW(s(24, dpi), 0, 0, 0, 700, 0, 0, 0, 0, 0, 0, 5, 0, w!("Segoe UI"));
+    // Reuse persistent cached backbuffer bitmap + ClearType fonts + brushes/pens
+    let (mem_dc, f_sm, f_md, f_lg, f_xl, bg_b) = {
+        let mut rc = cache().lock().unwrap();
+        rc.ensure_target(hdc_screen, cw, ch, dpi);
+        let bg = rc.brush(COL_BG);
+        (rc.mem_dc, rc.f_sm, rc.f_md, rc.f_lg, rc.f_xl, bg)
+    };
+    FillRect(mem_dc, &cr, bg_b);
     let old_f = SelectObject(mem_dc, f_md);
 
-    let mut hits = Vec::with_capacity(40);
+    let mut hits = Vec::with_capacity(48);
 
     let rec = snap.as_ref().map(|x| x.recording_active).unwrap_or(false);
     let live = snap.as_ref().map(|x| x.streaming_active).unwrap_or(false);
@@ -1280,10 +1466,10 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
                     let bw_sm = s(22, dpi);
                     let by1 = row_r.top + s(3, dpi);
                     let by2 = row_r.bottom - s(3, dpi);
-                    draw_btn(mem_dc, &mut hits, ButtonId::DeleteSource(i), RECT { left: bx - bw_sm, top: by1, right: bx, bottom: by2 }, "x", COL_BTN, COL_RED_HOVER, hover, s(3, dpi)); bx -= bw_sm + s(3, dpi);
-                    draw_btn(mem_dc, &mut hits, ButtonId::ToggleSourceLock(i), RECT { left: bx - bw_sm, top: by1, right: bx, bottom: by2 }, if src.locked { "L" } else { "U" }, if src.locked { COL_YELLOW } else { COL_BTN }, COL_BTN_HOVER, hover, s(3, dpi)); bx -= bw_sm + s(3, dpi);
-                    draw_btn(mem_dc, &mut hits, ButtonId::MoveSourceDown(i), RECT { left: bx - bw_sm, top: by1, right: bx, bottom: by2 }, "v", COL_BTN, COL_BTN_HOVER, hover, s(3, dpi)); bx -= bw_sm + s(3, dpi);
-                    draw_btn(mem_dc, &mut hits, ButtonId::MoveSourceUp(i), RECT { left: bx - bw_sm, top: by1, right: bx, bottom: by2 }, "^", COL_BTN, COL_BTN_HOVER, hover, s(3, dpi)); bx -= bw_sm + s(3, dpi);
+                    draw_btn(mem_dc, &mut hits, ButtonId::DeleteSource(i), RECT { left: bx - bw_sm, top: by1, right: bx, bottom: by2 }, "\u{00D7}", COL_BTN, COL_RED_HOVER, hover, s(3, dpi)); bx -= bw_sm + s(3, dpi);
+                    draw_btn(mem_dc, &mut hits, ButtonId::ToggleSourceLock(i), RECT { left: bx - bw_sm, top: by1, right: bx, bottom: by2 }, if src.locked { "\u{25CF}" } else { "\u{25CB}" }, if src.locked { COL_YELLOW } else { COL_BTN }, COL_BTN_HOVER, hover, s(3, dpi)); bx -= bw_sm + s(3, dpi);
+                    draw_btn(mem_dc, &mut hits, ButtonId::MoveSourceDown(i), RECT { left: bx - bw_sm, top: by1, right: bx, bottom: by2 }, "\u{25BC}", COL_BTN, COL_BTN_HOVER, hover, s(3, dpi)); bx -= bw_sm + s(3, dpi);
+                    draw_btn(mem_dc, &mut hits, ButtonId::MoveSourceUp(i), RECT { left: bx - bw_sm, top: by1, right: bx, bottom: by2 }, "\u{25B2}", COL_BTN, COL_BTN_HOVER, hover, s(3, dpi)); bx -= bw_sm + s(3, dpi);
                     draw_btn(mem_dc, &mut hits, ButtonId::ToggleSourceVis(i), RECT { left: bx - s(32, dpi), top: by1, right: bx, bottom: by2 }, if src.visible { "ON" } else { "OFF" }, if src.visible { COL_GREEN } else { COL_INPUT }, if src.visible { COL_GREEN_HOVER } else { COL_BTN_HOVER }, hover, s(3, dpi));
                     y += sr_h + s(4, dpi);
                 }
@@ -1464,13 +1650,6 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
 
     let _ = BitBlt(hdc_screen, 0, 0, cw, ch, mem_dc, 0, 0, SRCCOPY);
     SelectObject(mem_dc, old_f);
-    let _ = DeleteObject(f_sm);
-    let _ = DeleteObject(f_md);
-    let _ = DeleteObject(f_lg);
-    let _ = DeleteObject(f_xl);
-    SelectObject(mem_dc, old_bmp);
-    let _ = DeleteObject(mem_bmp);
-    let _ = DeleteDC(mem_dc);
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -1481,23 +1660,37 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     match msg {
         WM_ERASEBKGND => LRESULT(1),
+        WM_APP_IPC_UPDATE => {
+            let _ = InvalidateRect(hwnd, None, false);
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            let hover = ui().lock().ok().and_then(|g| g.hover);
+            let cur_id = match hover {
+                Some(ButtonId::TargetKeyField(_)) | Some(ButtonId::TargetUrlField(_)) => IDC_IBEAM,
+                Some(_) => IDC_HAND,
+                None => IDC_ARROW,
+            };
+            if let Ok(c) = LoadCursorW(None, cur_id) {
+                let _ = SetCursor(c);
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_LBUTTONUP => {
+            if let Ok(mut g) = ui().lock() {
+                if g.pressed.is_some() {
+                    g.pressed = None;
+                }
+            }
+            LRESULT(0)
+        }
         WM_SIZE => {
             let _ = InvalidateRect(hwnd, None, false);
             LRESULT(0)
         }
         WM_TIMER => {
-            if wparam.0 == TIMER_STATUS {
-                refresh_status();
-                let need_cfg = {
-                    let mut g = ui().lock().unwrap();
-                    g.status_tick = g.status_tick.wrapping_add(1);
-                    g.config.is_none()
-                };
-                if need_cfg {
-                    refresh_config();
-                }
-                let _ = InvalidateRect(hwnd, None, false);
-            } else if wparam.0 == TIMER_PREVIEW {
+            if wparam.0 == TIMER_PREVIEW {
                 let got_frame = {
                     let mut g = ui().lock().unwrap();
                     if g.mode == UiMode::Studio && g.preview_on {
@@ -1680,18 +1873,56 @@ unsafe extern "system" fn wnd_proc(
 
             match clicked {
                 Some(ButtonId::SaveReplay) => send_req(IpcRequest::SaveReplay, Some("Instant replay saved")),
-                Some(ButtonId::ToggleRec) => send_req(IpcRequest::ToggleRecording, None),
-                Some(ButtonId::ToggleLive) => send_req(IpcRequest::ToggleMultistream, None),
-                Some(ButtonId::ToggleReplayEnabled) => send_req(IpcRequest::ToggleReplay, None),
+                Some(ButtonId::ToggleRec) => {
+                    if let Ok(mut g) = ui().lock() {
+                        if let Some(ref mut st) = g.status {
+                            st.recording_active = !st.recording_active;
+                        }
+                    }
+                    send_req(IpcRequest::ToggleRecording, None);
+                }
+                Some(ButtonId::ToggleLive) => {
+                    if let Ok(mut g) = ui().lock() {
+                        if let Some(ref mut st) = g.status {
+                            st.streaming_active = !st.streaming_active;
+                        }
+                    }
+                    send_req(IpcRequest::ToggleMultistream, None);
+                }
+                Some(ButtonId::ToggleReplayEnabled) => {
+                    if let Ok(mut g) = ui().lock() {
+                        if let Some(ref mut st) = g.status {
+                            st.replay_enabled = !st.replay_enabled;
+                        }
+                    }
+                    send_req(IpcRequest::ToggleReplay, None);
+                }
                 Some(ButtonId::TogglePreview) => {
                     let next = !cur_prev;
                     if let Ok(mut g) = ui().lock() {
                         g.preview_on = next;
+                        if let Some(ref mut st) = g.status {
+                            st.preview_enabled = next;
+                        }
                     }
                     send_req(IpcRequest::SetPreviewEnabled { enabled: next }, None);
                 }
-                Some(ButtonId::ToggleMic) => send_req(IpcRequest::ToggleMicMute, None),
-                Some(ButtonId::ToggleDesk) => send_req(IpcRequest::ToggleDesktopMute, None),
+                Some(ButtonId::ToggleMic) => {
+                    if let Ok(mut g) = ui().lock() {
+                        if let Some(ref mut st) = g.status {
+                            st.mic_muted = !st.mic_muted;
+                        }
+                    }
+                    send_req(IpcRequest::ToggleMicMute, None);
+                }
+                Some(ButtonId::ToggleDesk) => {
+                    if let Ok(mut g) = ui().lock() {
+                        if let Some(ref mut st) = g.status {
+                            st.desktop_muted = !st.desktop_muted;
+                        }
+                    }
+                    send_req(IpcRequest::ToggleDesktopMute, None);
+                }
                 Some(ButtonId::SelectDisplay(idx)) => {
                     send_req(IpcRequest::SetCaptureOutput { output_index: idx }, Some("Switching display..."));
                     refresh_config();
@@ -1769,31 +2000,37 @@ unsafe extern "system" fn wnd_proc(
                     let prim = ui()
                         .lock()
                         .ok()
-                        .and_then(|g| g.config.as_ref().map(|c| c.primary_stream_index))
+                        .and_then(|mut g| {
+                            let c = g.config.as_mut()?;
+                            c.multistream_mode = multi;
+                            Some(c.primary_stream_index)
+                        })
                         .unwrap_or(1);
-                    send_req(
+                    send_req_cfg(
                         IpcRequest::SetStreamMode {
                             multistream: multi,
                             primary_index: prim,
                         },
                         None,
                     );
-                    refresh_config();
                 }
                 Some(ButtonId::SelectService(i)) => {
                     let multi = ui()
                         .lock()
                         .ok()
-                        .and_then(|g| g.config.as_ref().map(|c| c.multistream_mode))
+                        .and_then(|mut g| {
+                            let c = g.config.as_mut()?;
+                            c.primary_stream_index = i;
+                            Some(c.multistream_mode)
+                        })
                         .unwrap_or(false);
-                    send_req(
+                    send_req_cfg(
                         IpcRequest::SetStreamMode {
                             multistream: multi,
                             primary_index: i,
                         },
                         None,
                     );
-                    refresh_config();
                 }
                 Some(ButtonId::LinkYouTube) => {
                     let has_oauth = ui()
@@ -1842,8 +2079,14 @@ unsafe extern "system" fn wnd_proc(
                     open_path(hwnd, "https://console.cloud.google.com/apis/credentials");
                 }
                 Some(ButtonId::SelectScene(i)) => {
-                    send_req(IpcRequest::SelectScene { index: i }, None);
-                    refresh_config();
+                    if let Ok(mut g) = ui().lock() {
+                        if let Some(ref mut c) = g.config {
+                            if i < c.scenes.len() {
+                                c.active_scene_index = i;
+                            }
+                        }
+                    }
+                    send_req_cfg(IpcRequest::SelectScene { index: i }, None);
                 }
                 Some(ButtonId::AddScene) => {
                     let next_num = ui()
@@ -1998,53 +2241,67 @@ unsafe extern "system" fn wnd_proc(
                     refresh_config();
                 }
                 Some(ButtonId::ToggleSourceVis(i)) => {
-                    let sid = ui().lock().ok().and_then(|g| {
-                        let c = g.config.as_ref()?;
-                        Some(c.scenes.get(c.active_scene_index)?.sources.get(i)?.id.clone())
+                    let sid = ui().lock().ok().and_then(|mut g| {
+                        let c = g.config.as_mut()?;
+                        let s_item = c.scenes.get_mut(c.active_scene_index)?.sources.get_mut(i)?;
+                        s_item.visible = !s_item.visible;
+                        Some(s_item.id.clone())
                     });
                     if let Some(id) = sid {
-                        send_req(IpcRequest::ToggleSourceVisible { source_id: id }, None);
-                        refresh_config();
+                        send_req_cfg(IpcRequest::ToggleSourceVisible { source_id: id }, None);
                     }
                 }
                 Some(ButtonId::ToggleSourceLock(i)) => {
-                    let sid = ui().lock().ok().and_then(|g| {
-                        let c = g.config.as_ref()?;
-                        Some(c.scenes.get(c.active_scene_index)?.sources.get(i)?.id.clone())
+                    let sid = ui().lock().ok().and_then(|mut g| {
+                        let c = g.config.as_mut()?;
+                        let s_item = c.scenes.get_mut(c.active_scene_index)?.sources.get_mut(i)?;
+                        s_item.locked = !s_item.locked;
+                        Some(s_item.id.clone())
                     });
                     if let Some(id) = sid {
-                        send_req(IpcRequest::ToggleSourceLocked { source_id: id }, None);
-                        refresh_config();
+                        send_req_cfg(IpcRequest::ToggleSourceLocked { source_id: id }, None);
                     }
                 }
                 Some(ButtonId::MoveSourceUp(i)) => {
-                    let sid = ui().lock().ok().and_then(|g| {
-                        let c = g.config.as_ref()?;
-                        Some(c.scenes.get(c.active_scene_index)?.sources.get(i)?.id.clone())
+                    let sid = ui().lock().ok().and_then(|mut g| {
+                        let c = g.config.as_mut()?;
+                        let sources = &mut c.scenes.get_mut(c.active_scene_index)?.sources;
+                        let id = sources.get(i)?.id.clone();
+                        if i > 0 {
+                            sources.swap(i, i - 1);
+                        }
+                        Some(id)
                     });
                     if let Some(id) = sid {
-                        send_req(IpcRequest::MoveSourceOrder { source_id: id, delta: -1 }, None);
-                        refresh_config();
+                        send_req_cfg(IpcRequest::MoveSourceOrder { source_id: id, delta: -1 }, None);
                     }
                 }
                 Some(ButtonId::MoveSourceDown(i)) => {
-                    let sid = ui().lock().ok().and_then(|g| {
-                        let c = g.config.as_ref()?;
-                        Some(c.scenes.get(c.active_scene_index)?.sources.get(i)?.id.clone())
+                    let sid = ui().lock().ok().and_then(|mut g| {
+                        let c = g.config.as_mut()?;
+                        let sources = &mut c.scenes.get_mut(c.active_scene_index)?.sources;
+                        let id = sources.get(i)?.id.clone();
+                        if i + 1 < sources.len() {
+                            sources.swap(i, i + 1);
+                        }
+                        Some(id)
                     });
                     if let Some(id) = sid {
-                        send_req(IpcRequest::MoveSourceOrder { source_id: id, delta: 1 }, None);
-                        refresh_config();
+                        send_req_cfg(IpcRequest::MoveSourceOrder { source_id: id, delta: 1 }, None);
                     }
                 }
                 Some(ButtonId::DeleteSource(i)) => {
-                    let sid = ui().lock().ok().and_then(|g| {
-                        let c = g.config.as_ref()?;
-                        Some(c.scenes.get(c.active_scene_index)?.sources.get(i)?.id.clone())
+                    let sid = ui().lock().ok().and_then(|mut g| {
+                        let c = g.config.as_mut()?;
+                        let sources = &mut c.scenes.get_mut(c.active_scene_index)?.sources;
+                        if i < sources.len() {
+                            Some(sources.remove(i).id)
+                        } else {
+                            None
+                        }
                     });
                     if let Some(id) = sid {
-                        send_req(IpcRequest::RemoveSource { source_id: id }, None);
-                        refresh_config();
+                        send_req_cfg(IpcRequest::RemoveSource { source_id: id }, None);
                     }
                 }
                 Some(ButtonId::CycleSourceProp(i)) => {

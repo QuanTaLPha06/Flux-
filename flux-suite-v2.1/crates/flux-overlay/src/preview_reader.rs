@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, RECT};
 use windows::Win32::Graphics::Gdi::{
-    SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
-    HALFTONE, HDC, SRCCOPY,
+    SetStretchBltMode, StretchDIBits, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, COLORONCOLOR,
+    DIB_RGB_COLORS, HDC, SRCCOPY,
 };
 use windows::Win32::System::Memory::{
     MapViewOfFile, OpenFileMappingW, UnmapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS,
@@ -125,7 +125,9 @@ impl PreviewReader {
             ..Default::default()
         };
 
-        let _ = SetStretchBltMode(hdc, HALFTONE);
+        // COLORONCOLOR is 5-10x faster than CPU HALFTONE on 2560x1600 windows;
+        // DXGI VideoProcessorBlt already hardware-filtered the 864x540 preview surface.
+        let _ = SetStretchBltMode(hdc, COLORONCOLOR);
         let _ = StretchDIBits(
             hdc,
             dx,
