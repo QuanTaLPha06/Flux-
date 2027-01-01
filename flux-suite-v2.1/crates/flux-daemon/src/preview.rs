@@ -95,6 +95,21 @@ impl PreviewShmWriter {
             seq_atomic.store(self.seq, Ordering::Release);
         }
     }
+
+    /// Clears the shared preview slot so `Flux Studio` immediately drops stale frames
+    /// when switching scenes or when a Window/Game target is minimized or closed.
+    pub fn clear(&mut self) {
+        unsafe {
+            let hdr = self.view.Value as *mut u32;
+            hdr.write_volatile(PREVIEW_MAGIC);
+            hdr.add(2).write_volatile(0);
+            hdr.add(3).write_volatile(0);
+            hdr.add(4).write_volatile(0);
+            self.seq = self.seq.wrapping_add(1).max(1);
+            let seq_atomic = &*(hdr.add(1) as *const AtomicU32);
+            seq_atomic.store(self.seq, Ordering::Release);
+        }
+    }
 }
 
 impl Drop for PreviewShmWriter {

@@ -538,6 +538,10 @@ fn run_spike_free_pipeline(
                     if last_logged_win != *win_label {
                         println!("[flux-capture] Switching to GPU WGC Window Capture: '{win_label}'");
                         last_logged_win = win_label.clone();
+                        // Immediately clear stale Display Capture pixels from preview SHM!
+                        if let Some(ref mut pw) = preview_writer {
+                            pw.clear();
+                        }
                     }
                     if wgc_capturer.is_none() {
                         wgc_capturer = crate::capture::wgc::WgcWindowCapturer::new(capturer.d3d_device())

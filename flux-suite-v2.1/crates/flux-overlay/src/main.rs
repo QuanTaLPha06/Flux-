@@ -830,7 +830,7 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
     let mic_m = snap.as_ref().map(|x| x.mic_muted).unwrap_or(false);
     let desk_m = snap.as_ref().map(|x| x.desktop_muted).unwrap_or(false);
     let desk_lvl = snap.as_ref().map(|x| x.desktop_audio_level).unwrap_or(0.0);
-    let rec_secs = snap.as_ref().map(|x| x.recording_secs).unwrap_or(0);
+    let _rec_secs = snap.as_ref().map(|x| x.recording_secs).unwrap_or(0);
     let live_secs = snap.as_ref().map(|x| x.streaming_secs).unwrap_or(0);
     let cap_w = snap.as_ref().map(|x| x.capture_width).unwrap_or(0);
     let cap_h = snap.as_ref().map(|x| x.capture_height).unwrap_or(0);
@@ -1045,11 +1045,25 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
                     }
                 }
                 if !drew_frame {
+                    let wait_title = if !prev_on {
+                        "Preview Paused — 0% GPU Overhead".to_string()
+                    } else if let Some(wc) = win_cap_label {
+                        format!("Waiting for '{wc}'")
+                    } else {
+                        "Waiting for live capture frame...".to_string()
+                    };
+                    let wait_sub = if !prev_on {
+                        "Click 'Preview: ON' above to re-enable live monitor"
+                    } else if win_cap_label.is_some() {
+                        "Open or un-minimize the target window to resume GPU capture"
+                    } else {
+                        "Add or show a Display Capture / Color Source below"
+                    };
                     SelectObject(mem_dc, f_xl);
                     draw_text(
                         mem_dc,
                         RECT { left: pv_rect.left, top: pv_rect.top, right: pv_rect.right, bottom: pv_rect.bottom - s(26, dpi) },
-                        if prev_on { "Waiting for live capture frame..." } else { "Preview Paused — 0% GPU Overhead" },
+                        &wait_title,
                         COL_MUTED,
                         DT_CENTER,
                     );
@@ -1057,7 +1071,7 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
                     draw_text(
                         mem_dc,
                         RECT { left: pv_rect.left, top: pv_rect.top + s(28, dpi), right: pv_rect.right, bottom: pv_rect.bottom },
-                        if prev_on { "Add or show a Display Capture / Color Source below" } else { "Click 'Preview: ON' above to re-enable live monitor" },
+                        wait_sub,
                         0x00707070,
                         DT_CENTER,
                     );
@@ -2084,6 +2098,9 @@ unsafe extern "system" fn wnd_proc(
                                 c.active_scene_index = i;
                             }
                         }
+                        if let Some(ref mut p) = g.preview {
+                            p.has_frame = false;
+                        }
                     }
                     send_req_cfg(IpcRequest::SelectScene { index: i }, None);
                 }
@@ -2244,7 +2261,11 @@ unsafe extern "system" fn wnd_proc(
                         let c = g.config.as_mut()?;
                         let s_item = c.scenes.get_mut(c.active_scene_index)?.sources.get_mut(i)?;
                         s_item.visible = !s_item.visible;
-                        Some(s_item.id.clone())
+                        let id = s_item.id.clone();
+                        if let Some(ref mut p) = g.preview {
+                            p.has_frame = false;
+                        }
+                        Some(id)
                     });
                     if let Some(id) = sid {
                         send_req_cfg(IpcRequest::ToggleSourceVisible { source_id: id }, None);

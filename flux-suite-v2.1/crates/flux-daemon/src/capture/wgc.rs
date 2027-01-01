@@ -31,6 +31,7 @@ pub struct WgcWindowCapturer {
     target_label: String,
     pool_w: i32,
     pool_h: i32,
+    waiting_logged: bool,
     pub last_title: String,
 }
 
@@ -49,6 +50,7 @@ impl WgcWindowCapturer {
                 target_label: String::new(),
                 pool_w: 0,
                 pool_h: 0,
+                waiting_logged: false,
                 last_title: String::new(),
             })
         }
@@ -81,8 +83,9 @@ impl WgcWindowCapturer {
 
             let found = find_target_window_strict(label);
             let Some((hwnd, title)) = found else {
-                if self.target_label != label || self.session.is_some() {
+                if self.target_label != label || !self.waiting_logged || self.session.is_some() {
                     println!("[flux-wgc] Waiting for window '{label}' (not open)");
+                    self.waiting_logged = true;
                 }
                 if self.session.is_some() {
                     self.stop();
@@ -92,12 +95,17 @@ impl WgcWindowCapturer {
                 return Ok(false);
             };
             if IsIconic(hwnd).as_bool() {
-                if self.target_label != label || self.session.is_some() {
+                if self.target_label != label || !self.waiting_logged || self.session.is_some() {
                     println!("[flux-wgc] Waiting for window '{title}' (minimized)");
+                    self.waiting_logged = true;
+                }
+                if self.session.is_some() {
+                    self.stop();
                 }
                 self.target_label = label.to_string();
                 return Ok(false);
             }
+            self.waiting_logged = false;
 
             self.stop();
             let interop: IGraphicsCaptureItemInterop =

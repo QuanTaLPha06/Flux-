@@ -72,7 +72,15 @@ impl PreviewReader {
             let stride = hdr.add(4).read_volatile();
             let sw = hdr.add(5).read_volatile();
             let sh = hdr.add(6).read_volatile();
-            if w == 0 || h == 0 || w > PREVIEW_MAX_W || h > PREVIEW_MAX_H {
+            if w == 0 || h == 0 {
+                // Daemon explicitly cleared the preview (scene switch or target minimized/closed)
+                self.last_seq = seq;
+                self.width = 0;
+                self.height = 0;
+                self.has_frame = false;
+                return true;
+            }
+            if w > PREVIEW_MAX_W || h > PREVIEW_MAX_H {
                 return false;
             }
             let copy_len = (stride as usize).saturating_mul(h as usize);
