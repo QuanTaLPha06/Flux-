@@ -82,6 +82,7 @@ pub struct NativeFmp4Ring {
     base_decode_time: u64,
     audio_base_decode_time: u64,
     audio_config: Option<AudioTrackConfig>,
+    init_has_audio: bool,
     prev_pkt_pts_ms: Option<u64>,
 }
 
@@ -128,6 +129,7 @@ impl NativeFmp4Ring {
             base_decode_time: 0,
             audio_base_decode_time: 0,
             audio_config: None,
+            init_has_audio: false,
             prev_pkt_pts_ms: None,
         })
     }
@@ -142,6 +144,7 @@ impl NativeFmp4Ring {
 
     pub fn set_sps_pps(&mut self, sps: &[u8], pps: &[u8]) {
         if self.init_segment.is_none() {
+            let has_audio = self.audio_config.is_some();
             self.init_segment = Some(build_init_segment(
                 self.width,
                 self.height,
@@ -150,11 +153,21 @@ impl NativeFmp4Ring {
                 pps,
                 self.audio_config.as_ref(),
             ));
+            self.init_has_audio = has_audio;
         }
     }
 
+    pub fn has_init_segment(&self) -> bool {
+        self.init_segment.is_some()
+    }
+
+    pub fn has_audio_track(&self) -> bool {
+        self.init_has_audio
+    }
+
     pub fn push_audio_packet(&mut self, pkt: &EncodedAudioPacket) {
-        if self.audio_config.is_none() || pkt.data.is_empty() {
+        // Only append audio samples if the active init segment actually declares track_id=2 (mp4a).
+        if !self.init_has_audio || self.audio_config.is_none() || pkt.data.is_empty() {
             return;
         }
         self.pending_audio_mdat.extend_from_slice(&pkt.data);
@@ -287,6 +300,7 @@ impl NativeFmp4Ring {
         self.width = width;
         self.height = height;
         self.init_segment = None;
+        self.init_has_audio = false;
         self.pending_samples.clear();
         self.pending_mdat.clear();
         self.pending_audio_samples.clear();
@@ -361,5 +375,36 @@ impl NativeFmp4Ring {
         w.write_all(init)?;
         w.flush()?;
         Ok(w)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    #[test]
+    fn audio_is_ignored_when_init_segment_has_no_audio_track() {
+        let tmp = std::env::temp_dir().join(format!("flux_muxer_test_{}", std::process::id()));
+        let mut ring = NativeFmp4Ring::new(tmp.join("ring"), tmp.join("out"), 1280, 720, 30, 2).unwrap();
+        // Build init segment WITHOUT audio config first
+        let fake_sps = [0x67, 0x42, 0x00, 0x1F, 0xE9, 0x01, 0x40, 0x7B, 0x20];
+        let fake_pps = [0x68, 0xCE, 0x3C, 0x80];
+        ring.set_sps_pps(&fake_sps, &fake_pps);
+        assert!(ring.has_init_segment());
+        assert!(!ring.has_audio_track());
+
+        // Late audio config arrives after moov was already written without mp4a
+        ring.set_audio_config(48_000, 2, vec![0x11, 0x90]);
+        let apkt = EncodedAudioPacket {
+            pts_ms: 0,
+            duration_samples: 1024,
+            sample_rate: 48_000,
+            channels: 2,
+            data: Arc::from([0xDE, 0xAD, 0xBE, 0xEF].as_slice()),
+        };
+        ring.push_audio_packet(&apkt);
+        assert!(ring.pending_audio_samples.is_empty());
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

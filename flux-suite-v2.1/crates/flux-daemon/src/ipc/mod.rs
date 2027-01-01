@@ -160,6 +160,15 @@ impl IpcServer {
             Ok(IpcRequest::SetCaptureOutput { output_index }) => {
                 if let Ok(mut c) = self.config.lock() {
                     c.output_index = output_index;
+                    let idx = c.active_scene_index;
+                    if let Some(sc) = c.scenes.get_mut(idx) {
+                        for s in &mut sc.sources {
+                            if s.kind == flux_protocol::SourceKind::DisplayCapture && s.visible {
+                                s.target_index = output_index;
+                                s.target_label = format!("Display {output_index}");
+                            }
+                        }
+                    }
                     let _ = c.save();
                 }
                 let _ = self.cmd_tx.try_send(DaemonCommand::SetCaptureOutput(output_index));
@@ -245,6 +254,7 @@ impl IpcServer {
                     };
                 }
                 let cfg_ref = Arc::clone(&self.config);
+                let st_ref = Arc::clone(&self.state);
                 std::thread::Builder::new()
                     .name("flux-youtube-oauth".into())
                     .spawn(move || match crate::youtube_oauth::link_youtube_account(&cid, &csec) {
@@ -258,9 +268,13 @@ impl IpcServer {
                                 }
                                 let _ = c.save();
                                 println!("[flux-oauth] Linked YouTube channel: {}", res.channel_name);
+                                crate::push_notice(&st_ref, format!("Linked YouTube: {}", res.channel_name), false);
                             }
                         }
-                        Err(e) => eprintln!("[flux-oauth] YouTube link failed: {e:#}"),
+                        Err(e) => {
+                            eprintln!("[flux-oauth] YouTube link failed: {e:#}");
+                            crate::push_notice(&st_ref, format!("YouTube link failed: {e}"), true);
+                        }
                     })
                     .ok();
                 IpcResponse::Ack {
@@ -371,24 +385,66 @@ impl IpcServer {
                 }
                 Err(_) => IpcResponse::Error { message: "Config lock poisoned".into() },
             },
-            Ok(IpcRequest::RemoveScene { index }) => match self.config.lock() {
-                Ok(mut c) => {
-                    if c.scenes.len() <= 1 {
-                        return IpcResponse::Error { message: "Keep at least one scene".into() };
-                    }
-                    if index < c.scenes.len() {
-                        let removed = c.scenes.remove(index);
-                        if c.active_scene_index >= c.scenes.len() {
-                            c.active_scene_index = c.scenes.len() - 1;
+            Ok(IpcRequest::RemoveScene { index }) => {
+                let mut switch_disp: Option<u32> = None;
+                let mut desk_vis: Option<bool> = None;
+                let mut mic_vis: Option<bool> = None;
+                let removed_name = match self.config.lock() {
+                    Ok(mut c) => {
+                        if c.scenes.len() <= 1 {
+                            return IpcResponse::Error { message: "Keep at least one scene".into() };
                         }
-                        let _ = c.save();
-                        IpcResponse::Ack { ok: true, message: format!("Removed scene: {}", removed.name) }
-                    } else {
-                        IpcResponse::Error { message: "Invalid scene index".into() }
+                        if index < c.scenes.len() {
+                            let removed = c.scenes.remove(index);
+                            if c.active_scene_index >= c.scenes.len() {
+                                c.active_scene_index = c.scenes.len() - 1;
+                            }
+                            if let Some(sc) = c.scenes.get(c.active_scene_index) {
+                                for s in &sc.sources {
+                                    match s.kind {
+                                        flux_protocol::SourceKind::DisplayCapture if s.visible => {
+                                            switch_disp = Some(s.target_index);
+                                        }
+                                        flux_protocol::SourceKind::AudioOutputCapture => {
+                                            desk_vis = Some(s.visible);
+                                        }
+                                        flux_protocol::SourceKind::AudioInputCapture => {
+                                            mic_vis = Some(s.visible);
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            if let Some(d) = switch_disp {
+                                c.output_index = d;
+                            }
+                            let _ = c.save();
+                            removed.name
+                        } else {
+                            return IpcResponse::Error { message: "Invalid scene index".into() };
+                        }
+                    }
+                    Err(_) => return IpcResponse::Error { message: "Config lock poisoned".into() },
+                };
+                if let Some(d) = switch_disp {
+                    let _ = self.cmd_tx.try_send(DaemonCommand::SetCaptureOutput(d));
+                }
+                if let Some(vis) = desk_vis {
+                    if let Ok(st) = self.state.lock() {
+                        if st.desktop_muted == vis {
+                            let _ = self.cmd_tx.try_send(DaemonCommand::ToggleDesktopMute);
+                        }
                     }
                 }
-                Err(_) => IpcResponse::Error { message: "Config lock poisoned".into() },
-            },
+                if let Some(vis) = mic_vis {
+                    if let Ok(st) = self.state.lock() {
+                        if st.mic_muted == vis {
+                            let _ = self.cmd_tx.try_send(DaemonCommand::ToggleMicMute);
+                        }
+                    }
+                }
+                IpcResponse::Ack { ok: true, message: format!("Removed scene: {removed_name}") }
+            }
             Ok(IpcRequest::AddSource { source }) => {
                 let mut switch_disp = None;
                 let msg = match self.config.lock() {
@@ -538,40 +594,38 @@ impl IpcServer {
                     c.fps = fps.clamp(15, 120);
                     c.bitrate_kbps = bitrate_kbps.clamp(1000, 100_000);
                     let _ = c.save();
-                    if let Ok(mut st) = self.state.lock() {
-                        st.fps = c.fps;
-                        st.bitrate_kbps = c.bitrate_kbps;
-                    }
+                    // Do NOT mutate shared_state.fps/bitrate_kbps here — status bar must report
+                    // the actual running encoder values until Flux restarts and applies them.
                     IpcResponse::Ack {
                         ok: true,
-                        message: "Encoder settings saved (restart daemon to apply)".into(),
+                        message: "Encoder settings saved (restart Flux to apply)".into(),
                     }
                 }
                 Err(_) => IpcResponse::Error { message: "Config lock poisoned".into() },
             },
             Ok(IpcRequest::SaveReplay) => {
                 let _ = self.cmd_tx.try_send(DaemonCommand::SaveReplay);
-                IpcResponse::Ack { ok: true, message: "Replay saved".into() }
+                IpcResponse::Ack { ok: true, message: String::new() }
             }
             Ok(IpcRequest::ToggleReplay) => {
                 let _ = self.cmd_tx.try_send(DaemonCommand::ToggleReplay);
-                IpcResponse::Ack { ok: true, message: "Replay toggled".into() }
+                IpcResponse::Ack { ok: true, message: String::new() }
             }
             Ok(IpcRequest::ToggleRecording) => {
                 let _ = self.cmd_tx.try_send(DaemonCommand::ToggleRecording);
-                IpcResponse::Ack { ok: true, message: "Recording toggled".into() }
+                IpcResponse::Ack { ok: true, message: String::new() }
             }
             Ok(IpcRequest::ToggleMultistream) => {
                 let _ = self.cmd_tx.try_send(DaemonCommand::ToggleMultistream);
-                IpcResponse::Ack { ok: true, message: "Multistream toggled".into() }
+                IpcResponse::Ack { ok: true, message: String::new() }
             }
             Ok(IpcRequest::ToggleMicMute) => {
                 let _ = self.cmd_tx.try_send(DaemonCommand::ToggleMicMute);
-                IpcResponse::Ack { ok: true, message: "Mic mute toggled".into() }
+                IpcResponse::Ack { ok: true, message: String::new() }
             }
             Ok(IpcRequest::ToggleDesktopMute) => {
                 let _ = self.cmd_tx.try_send(DaemonCommand::ToggleDesktopMute);
-                IpcResponse::Ack { ok: true, message: "Desktop mute toggled".into() }
+                IpcResponse::Ack { ok: true, message: String::new() }
             }
             Ok(IpcRequest::SetReplaySeconds { seconds }) => {
                 let _ = self.cmd_tx.try_send(DaemonCommand::SetReplaySeconds(seconds));

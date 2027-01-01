@@ -187,6 +187,14 @@ pub struct DaemonStateSnapshot {
     pub dropped_frames_total: u64,
     pub free_disk_gb: f64,
     pub stream_health: Vec<StreamTargetHealth>,
+    #[serde(default)]
+    pub recording_pending: bool,
+    #[serde(default)]
+    pub last_notice: String,
+    #[serde(default)]
+    pub last_notice_is_error: bool,
+    #[serde(default)]
+    pub last_notice_seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

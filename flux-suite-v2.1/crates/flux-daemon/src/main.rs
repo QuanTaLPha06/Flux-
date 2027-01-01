@@ -37,6 +37,14 @@ use crate::hotkeys::{DaemonCommand, HotkeyManager};
 use crate::ipc::IpcServer;
 use crate::overlay_launcher::OverlayProcessController;
 
+pub fn push_notice(state: &Arc<Mutex<DaemonStateSnapshot>>, msg: impl Into<String>, is_error: bool) {
+    if let Ok(mut g) = state.lock() {
+        g.last_notice = msg.into();
+        g.last_notice_is_error = is_error;
+        g.last_notice_seq = g.last_notice_seq.wrapping_add(1).max(1);
+    }
+}
+
 fn main() -> Result<()> {
     // Single-instance guard: double-clicking Flux while running simply opens the Studio UI
     let _instance_mutex = unsafe {
@@ -90,6 +98,10 @@ fn main() -> Result<()> {
         dropped_frames_total: 0,
         free_disk_gb: telemetry::get_free_disk_gb(&config.output_dir()),
         stream_health: Vec::new(),
+        recording_pending: false,
+        last_notice: String::new(),
+        last_notice_is_error: false,
+        last_notice_seq: 0,
     }));
 
     let (cmd_tx, cmd_rx): (Sender<DaemonCommand>, Receiver<DaemonCommand>) = bounded(32);
@@ -311,6 +323,7 @@ fn run_spike_free_pipeline(
     let mut cpu_meter = telemetry::ProcessCpuMeter::new();
     let mut continuous_file: Option<BufWriter<File>> = None;
     let mut sps_synced = false;
+    let mut pending_start_recording = false;
     let mut pending_resume_recording = false;
     let mut awaiting_post_rebuild_frame = false;
     let mut recover_backoff_ms = 250u64;
@@ -338,62 +351,141 @@ fn run_spike_free_pipeline(
         while let Ok(cmd) = cmd_rx.try_recv() {
             match cmd {
                 DaemonCommand::SaveReplay => {
-                    match ring.prepare_replay_snapshot() {
-                        Ok((snapshot, flushed)) => {
-                            if let Some(frag_bytes) = flushed {
-                                if let Some(ref mut rec_writer) = continuous_file {
-                                    let _ = rec_writer.write_all(&frag_bytes);
-                                    let _ = rec_writer.flush();
+                    if !replay_enabled.load(Ordering::Relaxed) && ring.fragment_count() == 0 {
+                        push_notice(
+                            &shared_state,
+                            "Replay Buffer is OFF — turn it ON to save replays",
+                            true,
+                        );
+                    } else {
+                        match ring.prepare_replay_snapshot() {
+                            Ok((snapshot, flushed)) => {
+                                if let Some(frag_bytes) = flushed {
+                                    if let Some(ref mut rec_writer) = continuous_file {
+                                        if let Err(we) = rec_writer.write_all(&frag_bytes).and_then(|_| rec_writer.flush()) {
+                                            eprintln!("[flux-rec] Disk write error during replay flush: {we:#}");
+                                            continuous_file = None;
+                                            pending_start_recording = false;
+                                            pending_resume_recording = false;
+                                            rec_started_at = None;
+                                            recording_active.store(false, Ordering::SeqCst);
+                                            push_notice(&shared_state, format!("Recording stopped (disk error): {we}"), true);
+                                        }
+                                    }
+                                }
+                                stitch_handles.retain(|h| !h.is_finished());
+                                let st_ref = Arc::clone(&shared_state);
+                                if let Ok(h) = thread::Builder::new()
+                                    .name("flux-replay-stitch".into())
+                                    .spawn(move || {
+                                        power::set_current_thread_eco_qos();
+                                        match snapshot.write_clip() {
+                                            Ok(p) => {
+                                                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or("clip.mp4");
+                                                println!("[flux-replay] Saved native fMP4 clip: {}", p.display());
+                                                push_notice(&st_ref, format!("Saved replay: {name}"), false);
+                                            }
+                                            Err(e) => {
+                                                eprintln!("[flux-replay] Stitch error: {e:#}");
+                                                push_notice(&st_ref, format!("Replay save failed: {e}"), true);
+                                            }
+                                        }
+                                    })
+                                {
+                                    stitch_handles.push(h);
                                 }
                             }
-                            stitch_handles.retain(|h| !h.is_finished());
-                            if let Ok(h) = thread::Builder::new()
-                                .name("flux-replay-stitch".into())
-                                .spawn(move || {
-                                    power::set_current_thread_eco_qos();
-                                    match snapshot.write_clip() {
-                                        Ok(p) => println!("[flux-replay] Saved native fMP4 clip: {}", p.display()),
-                                        Err(e) => eprintln!("[flux-replay] Stitch error: {e:#}"),
-                                    }
-                                })
-                            {
-                                stitch_handles.push(h);
+                            Err(e) => {
+                                eprintln!("[flux-replay] Save error: {e:#}");
+                                push_notice(&shared_state, format!("Cannot save replay: {e}"), true);
                             }
                         }
-                        Err(e) => eprintln!("[flux-replay] Save error: {e:#}"),
                     }
                 }
                 DaemonCommand::ToggleReplay => {
                     let next = !replay_enabled.load(Ordering::SeqCst);
                     replay_enabled.store(next, Ordering::SeqCst);
+                    if let Ok(mut g) = shared_state.lock() {
+                        g.replay_enabled = next;
+                    }
+                    push_notice(
+                        &shared_state,
+                        if next { "Replay Buffer enabled" } else { "Replay Buffer disabled" },
+                        false,
+                    );
                 }
                 DaemonCommand::ToggleRecording => {
                     let next = !recording_active.load(Ordering::SeqCst);
                     if next {
-                        let ts = Local::now().format("%Y-%m-%d_%H-%M-%S");
-                        let rec_path = config.output_dir().join(format!("Rec_{ts}.mp4"));
-                        match ring.start_continuous_recording(&rec_path) {
-                            Ok(w) => {
-                                continuous_file = Some(w);
-                                pending_resume_recording = false;
-                                rec_started_at = Some(Instant::now());
-                                recording_active.store(true, Ordering::SeqCst);
-                                println!("[flux-rec] Started crash-safe fMP4: {}", rec_path.display());
+                        if sps_synced && ring.has_init_segment() {
+                            let ts = Local::now().format("%Y-%m-%d_%H-%M-%S");
+                            let fname = format!("Rec_{ts}.mp4");
+                            let rec_path = config.output_dir().join(&fname);
+                            match ring.start_continuous_recording(&rec_path) {
+                                Ok(w) => {
+                                    continuous_file = Some(w);
+                                    pending_start_recording = false;
+                                    pending_resume_recording = false;
+                                    rec_started_at = Some(Instant::now());
+                                    recording_active.store(true, Ordering::SeqCst);
+                                    println!("[flux-rec] Started crash-safe fMP4: {}", rec_path.display());
+                                    push_notice(&shared_state, format!("Recording started: {fname}"), false);
+                                }
+                                Err(e) => {
+                                    eprintln!("[flux-rec] Start failed: {e:#}");
+                                    continuous_file = None;
+                                    pending_start_recording = false;
+                                    pending_resume_recording = false;
+                                    rec_started_at = None;
+                                    recording_active.store(false, Ordering::SeqCst);
+                                    push_notice(&shared_state, format!("Recording failed: {e}"), true);
+                                }
                             }
-                            Err(e) => eprintln!("[flux-rec] Start failed: {e:#}"),
+                        } else {
+                            // Queue recording & wake up the capture/encode pipeline immediately.
+                            // As soon as the first NVENC SPS/PPS keyframe arrives, Rec_*.mp4 opens automatically.
+                            pending_start_recording = true;
+                            pending_resume_recording = false;
+                            rec_started_at = Some(Instant::now());
+                            recording_active.store(true, Ordering::SeqCst);
+                            println!("[flux-rec] Queued recording — waiting for first video keyframe.");
+                            push_notice(&shared_state, "Recording queued — waiting for first video frame", false);
+                        }
+                        if let Ok(mut g) = shared_state.lock() {
+                            g.recording_active = recording_active.load(Ordering::Relaxed);
+                            g.recording_pending = pending_start_recording || pending_resume_recording;
                         }
                     } else {
-                        if let Ok(Some(frag_bytes)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
-                            if let Some(ref mut rec_writer) = continuous_file {
-                                let _ = rec_writer.write_all(&frag_bytes);
+                        let was_waiting = pending_start_recording && continuous_file.is_none();
+                        let mut write_err: Option<String> = None;
+                        if let Some(mut rec_writer) = continuous_file.take() {
+                            if let Ok(Some(frag_bytes)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
+                                if let Err(we) = rec_writer.write_all(&frag_bytes).and_then(|_| rec_writer.flush()) {
+                                    write_err = Some(we.to_string());
+                                }
+                            } else {
                                 let _ = rec_writer.flush();
                             }
                         }
-                        continuous_file = None;
+                        pending_start_recording = false;
                         pending_resume_recording = false;
                         rec_started_at = None;
                         recording_active.store(false, Ordering::SeqCst);
-                        println!("[flux-rec] Stopped recording.");
+                        if let Ok(mut g) = shared_state.lock() {
+                            g.recording_active = false;
+                            g.recording_pending = false;
+                            g.recording_secs = 0;
+                        }
+                        if was_waiting {
+                            println!("[flux-rec] Cancelled queued recording.");
+                            push_notice(&shared_state, "Recording cancelled", false);
+                        } else if let Some(we) = write_err {
+                            eprintln!("[flux-rec] Error finalizing recording: {we}");
+                            push_notice(&shared_state, format!("Recording stopped with disk error: {we}"), true);
+                        } else {
+                            println!("[flux-rec] Stopped recording.");
+                            push_notice(&shared_state, "Recording saved", false);
+                        }
                     }
                 }
                 DaemonCommand::ToggleMultistream => {
@@ -401,25 +493,59 @@ fn run_spike_free_pipeline(
                         multistream.stop();
                         stream_started_at = None;
                         streaming_active.store(false, Ordering::SeqCst);
+                        if let Ok(mut g) = shared_state.lock() {
+                            g.streaming_active = false;
+                            g.streaming_secs = 0;
+                        }
+                        push_notice(&shared_state, "Streaming stopped", false);
                     } else {
-                        let targets = shared_config
+                        let (is_multi, targets) = shared_config
                             .lock()
                             .map(|c| {
                                 if c.multistream_mode {
-                                    c.stream_targets.clone()
+                                    (true, c.stream_targets.clone())
                                 } else if let Some(t) = c.stream_targets.get(c.primary_stream_index) {
                                     let mut single = t.clone();
                                     // In OBS single-stream mode, always stream the selected service if it has a key
                                     single.enabled = !single.stream_key.trim().is_empty();
-                                    vec![single]
+                                    (false, vec![single])
                                 } else {
-                                    Vec::new()
+                                    (false, Vec::new())
                                 }
                             })
-                            .unwrap_or_else(|_| config.stream_targets.clone());
-                        let count = multistream.start(&targets)?;
-                        stream_started_at = if count > 0 { Some(Instant::now()) } else { None };
-                        streaming_active.store(count > 0, Ordering::SeqCst);
+                            .unwrap_or_else(|_| (true, config.stream_targets.clone()));
+                        match multistream.start(&targets) {
+                            Ok(count) if count > 0 => {
+                                stream_started_at = Some(Instant::now());
+                                streaming_active.store(true, Ordering::SeqCst);
+                                if let Ok(mut g) = shared_state.lock() {
+                                    g.streaming_active = true;
+                                }
+                                push_notice(&shared_state, format!("Streaming started ({count} target{})", if count == 1 { "" } else { "s" }), false);
+                            }
+                            Ok(_) => {
+                                stream_started_at = None;
+                                streaming_active.store(false, Ordering::SeqCst);
+                                if let Ok(mut g) = shared_state.lock() {
+                                    g.streaming_active = false;
+                                }
+                                let msg = if is_multi {
+                                    "Enable at least one stream target with a key first"
+                                } else {
+                                    "Add a stream key (or link YouTube) before going live"
+                                };
+                                push_notice(&shared_state, msg, true);
+                            }
+                            Err(e) => {
+                                eprintln!("[flux-stream] Start failed: {e:#}");
+                                stream_started_at = None;
+                                streaming_active.store(false, Ordering::SeqCst);
+                                if let Ok(mut g) = shared_state.lock() {
+                                    g.streaming_active = false;
+                                }
+                                push_notice(&shared_state, format!("Stream start failed: {e}"), true);
+                            }
+                        }
                     }
                 }
                 DaemonCommand::SetPreviewEnabled(enabled) => {
@@ -594,6 +720,12 @@ fn run_spike_free_pipeline(
                 }
                 ActiveCaptureMode::SolidColor(bgr) => {
                     if !last_logged_win.is_empty() {
+                        if let Some(ref mut wgc) = wgc_capturer {
+                            wgc.stop();
+                        }
+                        if let Some(ref mut pw) = preview_writer {
+                            pw.clear();
+                        }
                         last_logged_win.clear();
                     }
                     let (cw_out, ch_out) = capturer.dimensions();
@@ -620,6 +752,9 @@ fn run_spike_free_pipeline(
                     if !last_logged_win.is_empty() {
                         if let Some(ref mut wgc) = wgc_capturer {
                             wgc.stop();
+                        }
+                        if let Some(ref mut pw) = preview_writer {
+                            pw.clear();
                         }
                         println!("[flux-capture] Switched back to Display Capture");
                         last_logged_win.clear();
@@ -804,6 +939,12 @@ fn run_spike_free_pipeline(
                             Ok(rebuilt_enc) => {
                                 capturer = rebuilt_cap;
                                 encoder = rebuilt_enc;
+                                // Drop WGC capturer so it never holds the OLD ID3D11Device!
+                                wgc_capturer = None;
+                                last_logged_win.clear();
+                                if let Some(ref mut pw) = preview_writer {
+                                    pw.clear();
+                                }
                                 ring.reset_for_resolution(new_w, new_h);
                                 if let Ok(mut g) = shared_state.lock() {
                                     g.capture_width = new_w;
@@ -836,21 +977,44 @@ fn run_spike_free_pipeline(
                     }
                 }
                 if !sps_synced {
-                    if let Some((sps, pps)) = encoder.sps_pps() {
-                        ring.set_sps_pps(sps, pps);
-                        multistream.set_sps_pps(sps.to_vec(), pps.to_vec());
-                        sps_synced = true;
-                        if pending_resume_recording {
-                            let ts = Local::now().format("%Y-%m-%d_%H-%M-%S");
-                            let rec_path = config.output_dir().join(format!("Rec_{ts}_res.mp4"));
-                            match ring.start_continuous_recording(&rec_path) {
-                                Ok(w) => {
-                                    continuous_file = Some(w);
-                                    pending_resume_recording = false;
-                                    recording_active.store(true, Ordering::SeqCst);
-                                    println!("[flux-rec] Resumed recording on new segment: {}", rec_path.display());
+                    let allow_video_only = pipeline_start.elapsed() >= Duration::from_millis(800);
+                    if audio_synced || allow_video_only {
+                        if let Some((sps, pps)) = encoder.sps_pps() {
+                            ring.set_sps_pps(sps, pps);
+                            multistream.set_sps_pps(sps.to_vec(), pps.to_vec());
+                            sps_synced = true;
+                            if pending_start_recording || pending_resume_recording {
+                                let ts = Local::now().format("%Y-%m-%d_%H-%M-%S");
+                                let suffix = if pending_resume_recording { "_res" } else { "" };
+                                let fname = format!("Rec_{ts}{suffix}.mp4");
+                                let rec_path = config.output_dir().join(&fname);
+                                match ring.start_continuous_recording(&rec_path) {
+                                    Ok(w) => {
+                                        continuous_file = Some(w);
+                                        let was_resume = pending_resume_recording;
+                                        pending_start_recording = false;
+                                        pending_resume_recording = false;
+                                        if rec_started_at.is_none() {
+                                            rec_started_at = Some(Instant::now());
+                                        }
+                                        recording_active.store(true, Ordering::SeqCst);
+                                        if was_resume {
+                                            println!("[flux-rec] Resumed recording on new segment: {}", rec_path.display());
+                                            push_notice(&shared_state, format!("Recording resumed: {fname}"), false);
+                                        } else {
+                                            println!("[flux-rec] Started queued recording: {}", rec_path.display());
+                                            push_notice(&shared_state, format!("Recording started: {fname}"), false);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        eprintln!("[flux-rec] Start/resume failed: {e:#}");
+                                        pending_start_recording = false;
+                                        pending_resume_recording = false;
+                                        rec_started_at = None;
+                                        recording_active.store(false, Ordering::SeqCst);
+                                        push_notice(&shared_state, format!("Recording failed: {e}"), true);
+                                    }
                                 }
-                                Err(e) => eprintln!("[flux-rec] Resume failed: {e:#}"),
                             }
                         }
                     }
@@ -875,8 +1039,15 @@ fn run_spike_free_pipeline(
                     if rep_on || rec_on {
                         if let Ok(Some(frag_bytes)) = ring.push_packet(pkt, rep_on) {
                             if let Some(ref mut rec_writer) = continuous_file {
-                                let _ = rec_writer.write_all(&frag_bytes);
-                                let _ = rec_writer.flush();
+                                if let Err(we) = rec_writer.write_all(&frag_bytes).and_then(|_| rec_writer.flush()) {
+                                    eprintln!("[flux-rec] Disk write error: {we:#}");
+                                    continuous_file = None;
+                                    pending_start_recording = false;
+                                    pending_resume_recording = false;
+                                    rec_started_at = None;
+                                    recording_active.store(false, Ordering::SeqCst);
+                                    push_notice(&shared_state, format!("Recording stopped (disk error): {we}"), true);
+                                }
                             }
                         }
                     }
@@ -900,6 +1071,9 @@ fn run_spike_free_pipeline(
                 }
             }
         } else {
+            // Discard stale audio packets while idle so a freshly started recording never opens
+            // with seconds-old audio from before the user clicked Record.
+            while audio_rx.try_recv().is_ok() {}
             thread::sleep(Duration::from_millis(100));
         }
 
@@ -913,11 +1087,13 @@ fn run_spike_free_pipeline(
                 g.recording_secs = rec_s;
                 g.streaming_secs = live_s;
                 g.recording_active = recording_active.load(Ordering::Relaxed);
+                g.recording_pending = pending_start_recording || pending_resume_recording;
                 g.streaming_active = streaming_active.load(Ordering::Relaxed);
                 g.replay_enabled = replay_enabled.load(Ordering::Relaxed);
                 g.preview_enabled = preview_enabled.load(Ordering::Relaxed);
                 g.mic_muted = mic_muted.load(Ordering::Relaxed);
                 g.desktop_muted = desktop_muted.load(Ordering::Relaxed);
+                g.ring_segments = ring.fragment_count();
                 g.stream_health = multistream.health_snapshot();
             }
             last_fast_ui_sync = Instant::now();
@@ -938,15 +1114,22 @@ fn run_spike_free_pipeline(
 
             // Disk guard: auto-pause recording if free disk drops below threshold
             if free_gb > 0.0 && free_gb < config.min_free_disk_gb && recording_active.load(Ordering::Relaxed) {
-                if let Ok(Some(frag_bytes)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
-                    if let Some(ref mut rec_writer) = continuous_file {
+                if let Some(mut rec_writer) = continuous_file.take() {
+                    if let Ok(Some(frag_bytes)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
                         let _ = rec_writer.write_all(&frag_bytes);
                         let _ = rec_writer.flush();
                     }
                 }
-                continuous_file = None;
+                pending_start_recording = false;
+                pending_resume_recording = false;
+                rec_started_at = None;
                 recording_active.store(false, Ordering::SeqCst);
                 eprintln!("[flux-guard] Low disk space ({free_gb:.2} GB) — flushed & stopped recording safely.");
+                push_notice(
+                    &shared_state,
+                    format!("Low disk space ({free_gb:.1} GB) — recording stopped safely"),
+                    true,
+                );
             }
 
             if let Ok(mut g) = shared_state.lock() {
@@ -954,6 +1137,7 @@ fn run_spike_free_pipeline(
                 g.working_set_mb = ws_mb;
                 g.process_cpu_pct = cpu_pct;
                 g.recording_active = recording_active.load(Ordering::Relaxed);
+                g.recording_pending = pending_start_recording || pending_resume_recording;
                 g.replay_enabled = replay_enabled.load(Ordering::Relaxed);
                 g.streaming_active = streaming_active.load(Ordering::Relaxed);
                 g.mic_muted = mic_muted.load(Ordering::Relaxed);

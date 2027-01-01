@@ -52,8 +52,8 @@
         <p class="lead">
           Flux is an experimental native Win32 capture, instant-replay, and streaming engine built around a single
           DXGI &rarr; NV12 VRAM ring &rarr; Async NVENC pipeline. Preliminary single-run testing on one RTX 5050 laptop
-          preliminary single-run testing on one RTX 5050 laptop looks promising, and Windows DPAPI + AAC-LC audio
-          are now wired, but <strong>live RTMP ingest testing and multi-game stress passes are still pending</strong>.
+          looks promising, and Windows DPAPI + AAC-LC audio are now wired, but <strong>live RTMP ingest testing and
+          multi-game stress passes are still pending</strong>.
         </p>
 
         <div class="hero-actions">
@@ -324,7 +324,7 @@
             <li><strong>Instant Stream Key flow:</strong> zero cloud setup. Click <em>Paste Key</em> and press <code>Alt+F12</code>.</li>
             <li><strong>Optional Google / YouTube OAuth:</strong> real PKCE loopback sign-in pulls your YouTube ingest URL and stream key automatically (requires your own Google Cloud Desktop Client ID in Settings).</li>
             <li><strong>No manual JSON editing:</strong> settings persist cleanly to <code>%LOCALAPPDATA%\Flux\flux_config.json</code> (or portable folder if present).</li>
-            <li><strong>Honest roadmap note:</strong> RTMP/RTMPS streaming is currently <em>H.264 video only</em> — AAC audio muxing and per-window WGC GPU capture are next on the roadmap.</li>
+            <li><strong>Honest roadmap note:</strong> 48 kHz stereo AAC-LC audio and zero-copy GPU <code>Windows.Graphics.Capture</code> per-window capture are implemented and locally verified for recording/replay; live RTMP ingest testing against Twitch/YouTube/Kick is still pending.</li>
           </ul>
         </div>
 
@@ -422,7 +422,7 @@
       <div class="gate-head mono">PRE-ALPHA SOFTWARE NOTICE</div>
       <h3 id="gate-title">Before you download Flux v1.1.0</h3>
       <ul class="gate-list">
-        <li><strong>What&rsquo;s new in v1.1.0:</strong> Real per-window capture (<code>PrintWindow</code> isolated window feed — Discord, Brave, Spotify, etc.), 48 kHz stereo AAC-LC audio muxed into fMP4 &amp; RTMP, Windows DPAPI secret storage, OAuth stdin config, and persistent GDI UI cache (5.6 ms repaint).</li>
+        <li><strong>What&rsquo;s new in v1.1.0:</strong> Zero-copy GPU <code>Windows.Graphics.Capture</code> (Discord, Brave, Spotify, FiveM, etc.), 48 kHz stereo AAC-LC audio muxed into fMP4 &amp; RTMP, queued Start Recording with real daemon error/status notices (no silent button snap-backs), Windows DPAPI secret storage, OAuth stdin config, and persistent GDI UI cache (5.6 ms repaint).</li>
         <li><strong>Early benchmark only:</strong> The RAM/CPU comparison reflects one 60s RTX 5050 FiveM run (<code>n=1</code>). Live RTMP ingest &amp; multi-game stress tests are still pending.</li>
         <li><strong>Unsigned executable:</strong> Windows SmartScreen may warn you before running. Always verify the SHA-256 checksum.</li>
         <li><strong>Live OAuth untested:</strong> Google / YouTube PKCE loopback has not yet been tested end-to-end against a live Google Cloud Client ID.</li>

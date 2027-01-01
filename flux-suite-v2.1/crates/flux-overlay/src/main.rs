@@ -229,7 +229,9 @@ struct UiState {
     add_source_open: bool,
     add_source_kind: SourceKind,
     enum_sources: EnumeratedSources,
-    toast: Option<(String, std::time::Instant)>,
+    toast: Option<(String, bool, std::time::Instant)>,
+    last_seen_notice_seq: u64,
+    optimistic_guard_until: Option<std::time::Instant>,
     hitboxes: Vec<HitBox>,
 }
 
@@ -257,6 +259,8 @@ fn ui() -> &'static Arc<Mutex<UiState>> {
             add_source_kind: SourceKind::DisplayCapture,
             enum_sources: EnumeratedSources::default(),
             toast: None,
+            last_seen_notice_seq: 0,
+            optimistic_guard_until: None,
             hitboxes: Vec::new(),
         }))
     })
@@ -288,7 +292,69 @@ fn fmt_hms(secs: u64) -> String {
 
 fn set_toast(msg: impl Into<String>) {
     if let Ok(mut g) = ui().lock() {
-        g.toast = Some((msg.into(), std::time::Instant::now()));
+        g.toast = Some((msg.into(), false, std::time::Instant::now()));
+    }
+}
+
+fn set_toast_err(msg: impl Into<String>) {
+    if let Ok(mut g) = ui().lock() {
+        g.toast = Some((msg.into(), true, std::time::Instant::now()));
+    }
+}
+
+fn arm_optimistic_guard() {
+    if let Ok(mut g) = ui().lock() {
+        g.optimistic_guard_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(650));
+    }
+}
+
+/// Merges a daemon status snapshot into `UiState` without letting stale polls overwrite
+/// in-flight optimistic toggles — while immediately honoring any new daemon notice or error.
+fn apply_daemon_status(mut st: DaemonStateSnapshot, force_redraw: bool) {
+    let changed = {
+        let Ok(mut g) = ui().lock() else { return };
+        let mut saw_notice = false;
+        if st.last_notice_seq > g.last_seen_notice_seq {
+            g.last_seen_notice_seq = st.last_notice_seq;
+            if !st.last_notice.is_empty() {
+                g.toast = Some((st.last_notice.clone(), st.last_notice_is_error, std::time::Instant::now()));
+            }
+            // Real daemon outcome arrived: snap immediately to authoritative state!
+            g.optimistic_guard_until = None;
+            saw_notice = true;
+        }
+        let guard_active = g
+            .optimistic_guard_until
+            .map(|t| std::time::Instant::now() < t)
+            .unwrap_or(false);
+        if guard_active {
+            if let Some(ref prev) = g.status {
+                st.recording_active = prev.recording_active;
+                st.streaming_active = prev.streaming_active;
+                st.replay_enabled = prev.replay_enabled;
+                st.mic_muted = prev.mic_muted;
+                st.desktop_muted = prev.desktop_muted;
+                st.preview_enabled = g.preview_on;
+            }
+        } else {
+            g.optimistic_guard_until = None;
+            g.preview_on = st.preview_enabled;
+        }
+        let prev_lvl = g.status.as_ref().map(|x| x.desktop_audio_level).unwrap_or(-1.0);
+        let prev_rec = g.status.as_ref().map(|x| (x.recording_active, x.recording_pending, x.streaming_active, x.streaming_secs, x.replay_enabled, x.ring_segments));
+        let prev_cpu = g.status.as_ref().map(|x| x.process_cpu_pct.to_bits()).unwrap_or(0);
+        let cur_rec = Some((st.recording_active, st.recording_pending, st.streaming_active, st.streaming_secs, st.replay_enabled, st.ring_segments));
+        let did_change = force_redraw
+            || saw_notice
+            || (st.desktop_audio_level - prev_lvl).abs() > 0.015
+            || cur_rec != prev_rec
+            || st.process_cpu_pct.to_bits() != prev_cpu
+            || g.status.is_none();
+        g.status = Some(st);
+        did_change
+    };
+    if changed {
+        notify_ui_redraw();
     }
 }
 
@@ -301,6 +367,7 @@ fn start_ipc_worker() {
             // Immediate initial fetch so window opens populated without blocking main thread
             if let Ok(IpcResponse::Status(st)) = ipc_client::send_request(&IpcRequest::GetStatus) {
                 if let Ok(mut g) = ui().lock() {
+                    g.last_seen_notice_seq = st.last_notice_seq;
                     g.preview_on = st.preview_enabled;
                     g.status = Some(st);
                 }
@@ -317,13 +384,28 @@ fn start_ipc_worker() {
                     Ok(BgJob::Send { req, toast, refresh_cfg }) => {
                         match ipc_client::send_request(&req) {
                             Ok(IpcResponse::Ack { ok: true, message }) => {
-                                set_toast(toast.unwrap_or(message));
+                                let text = toast.unwrap_or(message);
+                                if !text.is_empty() {
+                                    set_toast(text);
+                                }
+                            }
+                            Ok(IpcResponse::Ack { ok: false, message }) => {
+                                if let Ok(mut g) = ui().lock() {
+                                    g.optimistic_guard_until = None;
+                                }
+                                set_toast_err(message);
                             }
                             Ok(IpcResponse::Error { message }) => {
-                                set_toast(format!("Error: {message}"));
+                                if let Ok(mut g) = ui().lock() {
+                                    g.optimistic_guard_until = None;
+                                }
+                                set_toast_err(format!("Error: {message}"));
                             }
                             Err(e) => {
-                                set_toast(format!("Daemon offline: {e}"));
+                                if let Ok(mut g) = ui().lock() {
+                                    g.optimistic_guard_until = None;
+                                }
+                                set_toast_err(format!("Daemon offline: {e}"));
                             }
                             _ => {}
                         }
@@ -335,12 +417,10 @@ fn start_ipc_worker() {
                             }
                         }
                         if let Ok(IpcResponse::Status(st)) = ipc_client::send_request(&IpcRequest::GetStatus) {
-                            if let Ok(mut g) = ui().lock() {
-                                g.preview_on = st.preview_enabled;
-                                g.status = Some(st);
-                            }
+                            apply_daemon_status(st, true);
+                        } else {
+                            notify_ui_redraw();
                         }
-                        notify_ui_redraw();
                     }
                     Ok(BgJob::RefreshConfig) => {
                         if let Ok(IpcResponse::Config(cfg)) = ipc_client::send_request(&IpcRequest::GetConfig) {
@@ -370,26 +450,7 @@ fn start_ipc_worker() {
                             }
                         }
                         if let Ok(IpcResponse::Status(st)) = ipc_client::send_request(&IpcRequest::GetStatus) {
-                            let changed = {
-                                if let Ok(mut g) = ui().lock() {
-                                    let prev_lvl = g.status.as_ref().map(|x| x.desktop_audio_level).unwrap_or(-1.0);
-                                    let prev_rec = g.status.as_ref().map(|x| (x.recording_active, x.recording_secs, x.streaming_active, x.streaming_secs, x.replay_enabled));
-                                    let prev_cpu = g.status.as_ref().map(|x| x.process_cpu_pct.to_bits()).unwrap_or(0);
-                                    let cur_rec = Some((st.recording_active, st.recording_secs, st.streaming_active, st.streaming_secs, st.replay_enabled));
-                                    let did_change = (st.desktop_audio_level - prev_lvl).abs() > 0.015
-                                        || cur_rec != prev_rec
-                                        || st.process_cpu_pct.to_bits() != prev_cpu
-                                        || g.status.is_none();
-                                    g.preview_on = st.preview_enabled;
-                                    g.status = Some(st);
-                                    did_change
-                                } else {
-                                    false
-                                }
-                            };
-                            if changed {
-                                notify_ui_redraw();
-                            }
+                            apply_daemon_status(st, false);
                         }
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -792,8 +853,9 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
 
     let (mode, dpi, hover, snap, cfg, show_key, editing_target, editing_url, add_open, add_kind, enum_src, toast, prev_on) = {
         let g = ui().lock().unwrap();
-        let active_toast = g.toast.as_ref().and_then(|(m, ts)| {
-            if ts.elapsed().as_secs() < 4 { Some(m.clone()) } else { None }
+        let active_toast = g.toast.as_ref().and_then(|(m, is_err, ts)| {
+            let ttl = if *is_err { 6 } else { 4 };
+            if ts.elapsed().as_secs() < ttl { Some((m.clone(), *is_err)) } else { None }
         });
         (
             g.mode,
@@ -825,6 +887,7 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
     let mut hits = Vec::with_capacity(48);
 
     let rec = snap.as_ref().map(|x| x.recording_active).unwrap_or(false);
+    let rec_pending = snap.as_ref().map(|x| x.recording_pending).unwrap_or(false);
     let live = snap.as_ref().map(|x| x.streaming_active).unwrap_or(false);
     let rep_on = snap.as_ref().map(|x| x.replay_enabled).unwrap_or(true);
     let mic_m = snap.as_ref().map(|x| x.mic_muted).unwrap_or(false);
@@ -885,10 +948,10 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
             let pill_h = s(24, dpi);
             let pill_y = (hdr_h - pill_h) / 2;
             let live_lbl = if live { format!("LIVE {}", fmt_hms(live_secs)) } else { "STREAM OFF".into() };
-            let rec_lbl = if rec { "RECORDING" } else { "REC OFF" };
+            let rec_lbl = if rec && rec_pending { "REC (WAIT)" } else if rec { "RECORDING" } else { "REC OFF" };
             for (txt, col, w_px) in [
                 (live_lbl.as_str(), if live { COL_RED } else { COL_CARD }, 110),
-                (rec_lbl, if rec { COL_RED } else { COL_CARD }, 104),
+                (rec_lbl, if rec && rec_pending { 0x001D6E96 } else if rec { COL_RED } else { COL_CARD }, 104),
                 (if rep_on { "REPLAY ON" } else { "REPLAY OFF" }, if rep_on { COL_GREEN } else { COL_CARD }, 96),
             ] {
                 let pw = s(w_px, dpi);
@@ -909,11 +972,11 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
             draw_btn(mem_dc, &mut hits, ButtonId::SwitchMode(UiMode::SlimBar), hb_slim, "Slim Bar (Alt+Z)", COL_BTN, COL_BTN_HOVER, hover, rad);
             draw_btn(mem_dc, &mut hits, ButtonId::OpenClips, hb_clips, "Clips Folder", COL_BTN, COL_BTN_HOVER, hover, rad);
 
-            if let Some(ref msg) = toast {
+            if let Some((ref msg, is_err)) = toast {
                 SelectObject(mem_dc, f_sm);
                 let tr = RECT { left: tx + s(6, dpi), top: 0, right: hb_clips.left - s(10, dpi), bottom: hdr_h };
                 if tr.right > tr.left + s(60, dpi) {
-                    draw_text(mem_dc, tr, msg, 0x0080E890, DT_CENTER);
+                    draw_text(mem_dc, tr, msg, if is_err { 0x006A6AFF } else { 0x0080E890 }, DT_CENTER);
                 }
             }
 
@@ -1533,7 +1596,7 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
                 let mut y = d4.top + s(40, dpi);
                 SelectObject(mem_dc, f_md);
                 draw_btn(mem_dc, &mut hits, ButtonId::ToggleLive, RECT { left: d4.left + s(10, dpi), top: y, right: d4.right - s(10, dpi), bottom: y + d_bh }, if live { "Stop Streaming" } else { "Start Streaming" }, if live { COL_RED } else { COL_BLUE }, if live { COL_RED_HOVER } else { COL_BLUE_HOVER }, hover, rad); y += d_bh + d_bgap;
-                draw_btn(mem_dc, &mut hits, ButtonId::ToggleRec, RECT { left: d4.left + s(10, dpi), top: y, right: d4.right - s(10, dpi), bottom: y + d_bh }, if rec { "Stop Recording" } else { "Start Recording" }, if rec { COL_RED } else { COL_BTN }, if rec { COL_RED_HOVER } else { COL_BTN_HOVER }, hover, rad); y += d_bh + d_bgap;
+                draw_btn(mem_dc, &mut hits, ButtonId::ToggleRec, RECT { left: d4.left + s(10, dpi), top: y, right: d4.right - s(10, dpi), bottom: y + d_bh }, if rec && rec_pending { "Cancel (Waiting...)" } else if rec { "Stop Recording" } else { "Start Recording" }, if rec && rec_pending { 0x001D6E96 } else if rec { COL_RED } else { COL_BTN }, if rec && rec_pending { 0x002685B5 } else if rec { COL_RED_HOVER } else { COL_BTN_HOVER }, hover, rad); y += d_bh + d_bgap;
                 draw_btn(mem_dc, &mut hits, ButtonId::SwitchMode(UiMode::Settings), RECT { left: d4.left + s(10, dpi), top: y, right: d4.right - s(10, dpi), bottom: y + d_bh }, "Settings", COL_BTN, COL_BTN_HOVER, hover, rad); y += d_bh + d_bgap;
                 draw_btn(mem_dc, &mut hits, ButtonId::Close, RECT { left: d4.left + s(10, dpi), top: y, right: d4.right - s(10, dpi), bottom: y + d_bh }, "Hide to Tray", COL_BTN, COL_BTN_HOVER, hover, rad);
 
@@ -1641,7 +1704,7 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
                 format!(
                     "  LIVE: {}   |   REC: {}   |   CPU: {:.2}%   |   WS: {:.1} MB (Priv: {:.1} MB)   |   {} fps @ {:.1} Mbps   |   Dropped: {}   |   Disk: {:.1} GB free",
                     if live { fmt_hms(live_secs) } else { "OFF".into() },
-                    if rec { "ON" } else { "OFF" },
+                    if rec && rec_pending { "WAIT" } else if rec { "ON" } else { "OFF" },
                     cpu_pct,
                     ws_mb,
                     priv_mb,
@@ -1786,14 +1849,38 @@ unsafe extern "system" fn wnd_proc(
             }
 
             if vk == VK_ESCAPE.0 {
-                PostQuitMessage(0);
+                let closed_modal = ui().lock().ok().map(|mut g| {
+                    if g.add_source_open {
+                        g.add_source_open = false;
+                        true
+                    } else {
+                        false
+                    }
+                }).unwrap_or(false);
+                if closed_modal {
+                    let _ = InvalidateRect(hwnd, None, false);
+                } else {
+                    PostQuitMessage(0);
+                }
             } else if vk == VK_F10.0 {
-                send_req(IpcRequest::SaveReplay, Some("Instant replay saved"));
+                send_req(IpcRequest::SaveReplay, None);
                 let _ = InvalidateRect(hwnd, None, false);
             } else if vk == VK_F11.0 {
+                arm_optimistic_guard();
+                if let Ok(mut g) = ui().lock() {
+                    if let Some(ref mut st) = g.status {
+                        st.recording_active = !st.recording_active;
+                    }
+                }
                 send_req(IpcRequest::ToggleRecording, None);
                 let _ = InvalidateRect(hwnd, None, false);
             } else if vk == VK_F12.0 {
+                arm_optimistic_guard();
+                if let Ok(mut g) = ui().lock() {
+                    if let Some(ref mut st) = g.status {
+                        st.streaming_active = !st.streaming_active;
+                    }
+                }
                 send_req(IpcRequest::ToggleMultistream, None);
                 let _ = InvalidateRect(hwnd, None, false);
             }
@@ -1885,16 +1972,21 @@ unsafe extern "system" fn wnd_proc(
             }
 
             match clicked {
-                Some(ButtonId::SaveReplay) => send_req(IpcRequest::SaveReplay, Some("Instant replay saved")),
+                Some(ButtonId::SaveReplay) => send_req(IpcRequest::SaveReplay, None),
                 Some(ButtonId::ToggleRec) => {
+                    arm_optimistic_guard();
                     if let Ok(mut g) = ui().lock() {
                         if let Some(ref mut st) = g.status {
                             st.recording_active = !st.recording_active;
+                            if !st.recording_active {
+                                st.recording_pending = false;
+                            }
                         }
                     }
                     send_req(IpcRequest::ToggleRecording, None);
                 }
                 Some(ButtonId::ToggleLive) => {
+                    arm_optimistic_guard();
                     if let Ok(mut g) = ui().lock() {
                         if let Some(ref mut st) = g.status {
                             st.streaming_active = !st.streaming_active;
@@ -1903,6 +1995,7 @@ unsafe extern "system" fn wnd_proc(
                     send_req(IpcRequest::ToggleMultistream, None);
                 }
                 Some(ButtonId::ToggleReplayEnabled) => {
+                    arm_optimistic_guard();
                     if let Ok(mut g) = ui().lock() {
                         if let Some(ref mut st) = g.status {
                             st.replay_enabled = !st.replay_enabled;
@@ -1912,6 +2005,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 Some(ButtonId::TogglePreview) => {
                     let next = !cur_prev;
+                    arm_optimistic_guard();
                     if let Ok(mut g) = ui().lock() {
                         g.preview_on = next;
                         if let Some(ref mut st) = g.status {
@@ -1921,6 +2015,7 @@ unsafe extern "system" fn wnd_proc(
                     send_req(IpcRequest::SetPreviewEnabled { enabled: next }, None);
                 }
                 Some(ButtonId::ToggleMic) => {
+                    arm_optimistic_guard();
                     if let Ok(mut g) = ui().lock() {
                         if let Some(ref mut st) = g.status {
                             st.mic_muted = !st.mic_muted;
@@ -1929,6 +2024,7 @@ unsafe extern "system" fn wnd_proc(
                     send_req(IpcRequest::ToggleMicMute, None);
                 }
                 Some(ButtonId::ToggleDesk) => {
+                    arm_optimistic_guard();
                     if let Ok(mut g) = ui().lock() {
                         if let Some(ref mut st) = g.status {
                             st.desktop_muted = !st.desktop_muted;
@@ -2122,10 +2218,14 @@ unsafe extern "system" fn wnd_proc(
                     let idx = ui()
                         .lock()
                         .ok()
-                        .and_then(|g| g.config.as_ref().map(|c| c.active_scene_index))
+                        .and_then(|mut g| {
+                            if let Some(ref mut p) = g.preview {
+                                p.has_frame = false;
+                            }
+                            g.config.as_ref().map(|c| c.active_scene_index)
+                        })
                         .unwrap_or(0);
-                    send_req(IpcRequest::RemoveScene { index: idx }, None);
-                    refresh_config();
+                    send_req_cfg(IpcRequest::RemoveScene { index: idx }, None);
                 }
                 Some(ButtonId::OpenAddSourceModal) => {
                     refresh_enum_sources();
@@ -2315,7 +2415,13 @@ unsafe extern "system" fn wnd_proc(
                         let c = g.config.as_mut()?;
                         let sources = &mut c.scenes.get_mut(c.active_scene_index)?.sources;
                         if i < sources.len() {
-                            Some(sources.remove(i).id)
+                            let removed = sources.remove(i);
+                            if matches!(removed.kind, SourceKind::DisplayCapture | SourceKind::WindowCapture | SourceKind::GameCapture) {
+                                if let Some(ref mut p) = g.preview {
+                                    p.has_frame = false;
+                                }
+                            }
+                            Some(removed.id)
                         } else {
                             None
                         }
@@ -2383,6 +2489,8 @@ unsafe extern "system" fn wnd_proc(
                         g.mode = next_mode;
                         g.hover = None;
                         g.editing_target = None;
+                        g.editing_url = false;
+                        g.add_source_open = false;
                     }
                     if style_changed {
                         apply_window_mode(hwnd, next_mode, dpi);
