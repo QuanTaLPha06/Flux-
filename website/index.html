@@ -1,0 +1,416 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Flux — Zero-Overhead Windows Capture, Replay &amp; Streaming</title>
+  <meta name="description" content="Native Rust + NVENC Windows capture, instant replay, and OBS-style streaming engine using 75 MB RAM instead of 400–850 MB.">
+  <link rel="icon" href="assets/flux.ico">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&family=Space+Grotesk:wght@500;600;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="scanline-grid" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a href="#top" class="brand">
+        <span class="brand-mark" aria-hidden="true">
+          <img src="assets/flux.ico" alt="" width="28" height="28">
+        </span>
+        <span class="brand-word">FLUX</span>
+        <span class="brand-ver">v1.0.0</span>
+      </a>
+      <nav class="nav" aria-label="Primary">
+        <a href="#benchmarks">Benchmarks</a>
+        <a href="#studio">Studio</a>
+        <a href="#architecture">Pipeline</a>
+        <a href="#streaming">Streaming</a>
+        <a href="https://github.com/QuanTaLPha06/Flux-" target="_blank" rel="noopener">GitHub</a>
+      </nav>
+      <a href="downloads/FluxSetup-1.0.0.exe" download="FluxSetup-1.0.0.exe" class="btn btn-sm btn-primary">
+        <span>Download .exe</span>
+      </a>
+    </div>
+  </header>
+
+  <main id="top">
+    <!-- HERO -->
+    <section class="hero shell">
+      <div class="hero-copy">
+        <div class="eyebrow">
+          <span class="signal-dot"></span>
+          <span>WINDOWS 10 / 11 &middot; NATIVE RUST &middot; ASYNC NVENC</span>
+        </div>
+        <h1>Capture at 60&nbsp;fps.<br>Leave 500&nbsp;MB on the table.</h1>
+        <p class="lead">
+          Flux replaces bloated capture overlays with a single native Win32 engine.
+          Zero-copy DXGI to NV12 VRAM ring, persistent hardware NVENC, native fragmented MP4 replay,
+          and an OBS-style Studio that drops to <strong>0&nbsp;MB</strong> the instant you close it.
+        </p>
+
+        <div class="hero-actions">
+          <a href="downloads/FluxSetup-1.0.0.exe" download="FluxSetup-1.0.0.exe" class="btn btn-lg btn-primary" id="hero-download">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+            <span>Download Flux for Windows</span>
+          </a>
+          <a href="#benchmarks" class="btn btn-lg btn-ghost">See FiveM Benchmarks</a>
+        </div>
+
+        <div class="installer-meta mono">
+          <span>FluxSetup-1.0.0.exe</span>
+          <span class="sep">/</span>
+          <span id="meta-size">x64 Native Installer</span>
+          <span class="sep">/</span>
+          <span>Shows in Task Manager as <strong class="em">Flux</strong></span>
+        </div>
+      </div>
+
+      <div class="hero-stage">
+        <div class="scope-frame" aria-label="Stylized illustration of the Flux Studio interface">
+          <div class="scope-bar mono">
+            <span class="scope-rec"><i class="rec-dot"></i>PREVIEW &middot; 864&times;540 &le;20&nbsp;FPS</span>
+            <span>FLUX STUDIO &middot; WIN32 NATIVE</span>
+          </div>
+          <div class="mock-studio">
+            <div class="mock-topbar mono">
+              <span class="mock-brand"><i class="signal-dot"></i> FLUX STUDIO</span>
+              <span class="mock-pill active">Studio</span>
+              <span class="mock-pill">Settings</span>
+              <span class="mock-pill mock-green">REPLAY ON</span>
+            </div>
+            <div class="mock-body">
+              <div class="mock-stage">
+                <div class="mock-canvas">
+                  <div class="mock-crosshair"></div>
+                  <div class="mock-stage-badge mono">GAMEPLAY &middot; 1920&times;1080 @ 60 FPS</div>
+                  <div class="mock-stage-sub mono">Zero-Copy DXGI &rarr; 4-Slot NV12 Ring &rarr; Async NVENC</div>
+                </div>
+              </div>
+              <div class="mock-stream mono">
+                <div class="mock-hdr"><span>STREAM</span><span class="mock-switch"><em>Single</em> / Multi</span></div>
+                <div class="mock-golive">GO LIVE (Alt+F12)</div>
+                <div class="mock-tabs"><span>Twitch</span><span class="on">YouTube</span><span>Kick</span><span>Custom</span></div>
+                <div class="mock-field">rtmp://a.rtmp.youtube.com/live2</div>
+                <div class="mock-field dim">&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;&bull;</div>
+                <div class="mock-btns"><span>Show</span><span class="accent">Paste Key</span><span>Clear</span></div>
+              </div>
+            </div>
+            <div class="mock-docks mono">
+              <div class="mock-dock">
+                <div class="mock-dh">SCENES</div>
+                <div class="mock-item on">Gameplay</div>
+                <div class="mock-item">Just Chatting</div>
+                <div class="mock-item">Starting Soon</div>
+              </div>
+              <div class="mock-dock">
+                <div class="mock-dh">SOURCES</div>
+                <div class="mock-item"><i class="sd c1"></i>Display Capture <span class="tag-on">ON</span></div>
+                <div class="mock-item"><i class="sd c2"></i>Game Capture <span class="tag-off">OFF</span></div>
+                <div class="mock-item"><i class="sd c3"></i>Desktop Audio <span class="tag-on">ON</span></div>
+                <div class="mock-item"><i class="sd c3"></i>Microphone <span class="tag-on">ON</span></div>
+              </div>
+              <div class="mock-dock">
+                <div class="mock-dh">AUDIO MIXER</div>
+                <div class="mock-meter-lbl">Desktop Audio <span class="em">LIVE</span></div>
+                <div class="mock-meter"><i style="width:52%"></i></div>
+                <div class="mock-meter-lbl">Microphone <span>READY</span></div>
+                <div class="mock-meter"><i style="width:12%"></i></div>
+              </div>
+              <div class="mock-dock">
+                <div class="mock-dh">CONTROLS</div>
+                <div class="mock-item on">Start Streaming</div>
+                <div class="mock-item">Start Recording</div>
+                <div class="mock-item">Save Replay</div>
+              </div>
+            </div>
+          </div>
+          <div class="scope-foot mono">
+            <span>0% preview GPU when window is closed</span>
+            <span>Stylized UI schematic (no personal media)</span>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TELEMETRY STRIP -->
+    <section class="telemetry-strip">
+      <div class="shell telemetry-grid">
+        <div class="kpi">
+          <div class="kpi-val mono">71–76<span> MB</span></div>
+          <div class="kpi-lbl">Active working set (60 fps Rec + Replay)</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-val mono">0.40–0.55<span>%</span></div>
+          <div class="kpi-lbl">Average CPU on 16-thread laptop under FiveM</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-val mono">60.00<span> fps</span></div>
+          <div class="kpi-lbl">Verified pacer &amp; real PTS-delta durations</div>
+        </div>
+        <div class="kpi">
+          <div class="kpi-val mono">0<span> skips</span></div>
+          <div class="kpi-lbl">NV12 VRAM ring drops across gameplay run</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- BENCHMARKS -->
+    <section id="benchmarks" class="section shell">
+      <div class="section-head">
+        <div>
+          <span class="section-tag mono">01 / ACTIVE-VS-ACTIVE BENCHMARK</span>
+          <h2>Measured against active NVIDIA Instant Replay.</h2>
+          <p class="section-desc">
+            No idle-vs-active tricks. Both sides actively ran replay buffering at 1920&times;1080@60 during live FiveM gameplay
+            on the same RTX 5050 laptop (<code>-NoSmi</code>, sequential runs to avoid encoder contention). We also break out
+            <code>nvcontainer</code> separately for an honest full-stack view.
+          </p>
+        </div>
+        <div class="segmented" role="tablist" aria-label="Benchmark metric">
+          <button type="button" class="seg-btn active" data-metric="ws" role="tab" aria-selected="true">Working Set</button>
+          <button type="button" class="seg-btn" data-metric="priv" role="tab" aria-selected="false">Private RAM</button>
+          <button type="button" class="seg-btn" data-metric="cpu" role="tab" aria-selected="false">Avg CPU</button>
+        </div>
+      </div>
+
+      <div class="bench-board">
+        <div class="bench-row highlight">
+          <div class="bench-name">
+            <strong>Flux</strong>
+            <span class="mono">1 process &middot; active 60 fps Rec + Replay</span>
+          </div>
+          <div class="bench-track">
+            <div class="bench-bar bar-flux" id="bar-flux" style="width: 11.5%;"></div>
+          </div>
+          <div class="bench-num mono" id="val-flux">75.9 MB</div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-name">
+            <strong>Flux + Studio UI open</strong>
+            <span class="mono">2 processes &middot; live preview active (+16.2 MB WS)</span>
+          </div>
+          <div class="bench-track">
+            <div class="bench-bar bar-flux-ui" id="bar-flux-ui" style="width: 14%;"></div>
+          </div>
+          <div class="bench-num mono" id="val-flux-ui">92.1 MB</div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-name">
+            <strong>NVIDIA Overlay + Helper</strong>
+            <span class="mono">6 processes &middot; active Instant Replay (UI/helper only)</span>
+          </div>
+          <div class="bench-track">
+            <div class="bench-bar bar-nv" id="bar-nv" style="width: 60.4%;"></div>
+          </div>
+          <div class="bench-num mono" id="val-nv">397.5 MB</div>
+        </div>
+
+        <div class="bench-row">
+          <div class="bench-name">
+            <strong>Full NVIDIA Stack (+4 nvcontainer)</strong>
+            <span class="mono">10 processes &middot; complete active overlay footprint</span>
+          </div>
+          <div class="bench-track">
+            <div class="bench-bar bar-nv-full" id="bar-nv-full" style="width: 100%;"></div>
+          </div>
+          <div class="bench-num mono" id="val-nv-full">658.5 MB</div>
+        </div>
+      </div>
+
+      <p class="bench-footnote mono">
+        Test caveat: Single 60s sequential runs on RTX 5050 Laptop (driver 621.14, 16 logical cores). Flux survived a double
+        1920&times;1080 &rarr; 2560&times;1600 &rarr; 1920&times;1080 Alt+Tab switch mid-run with 1.2s debounce, zero decoder warnings,
+        and 0.87% peak CPU (user reported no perceived FPS drop).
+      </p>
+    </section>
+
+    <!-- STUDIO OVERVIEW (ZERO PERSONAL MEDIA) -->
+    <section id="studio" class="section shell">
+      <div class="section-head">
+        <div>
+          <span class="section-tag mono">02 / STUDIO CAPABILITIES</span>
+          <h2>OBS-familiar Studio. Built without Electron bloat.</h2>
+          <p class="section-desc">
+            Flux Studio is a pure native Win32 double-buffered window that opens only when you need it —
+            and frees 100% of its UI memory the instant you close it to the system tray.
+          </p>
+        </div>
+      </div>
+
+      <div class="cap-grid">
+        <article class="cap-card">
+          <span class="cap-tag mono">SCENES &amp; SOURCES</span>
+          <h3>5-dock OBS workflow</h3>
+          <p>Switch scenes (<em>Gameplay</em>, <em>Just Chatting</em>, <em>Starting Soon</em>) and manage Display, Window, Game, Audio Output/Input, Text, Image, and Color sources with show/hide, lock, and z-order controls.</p>
+        </article>
+        <article class="cap-card">
+          <span class="cap-tag mono">LIVE MONITOR</span>
+          <h3>Gated GPU preview</h3>
+          <p>Hardware-downscaled BGRA shared-memory preview (&le;20 fps) runs only while Studio is open and visible — 0% preview GPU overhead during gameplay when minimized or closed.</p>
+        </article>
+        <article class="cap-card">
+          <span class="cap-tag mono">AUDIO METER</span>
+          <h3>Real-time WASAPI loopback</h3>
+          <p>Event-driven desktop audio capture drives the 24-segment peak meter with quick click-to-mute toggles. <em>Note: AAC audio muxing into MP4/RTMP is not wired yet (video-only pre-alpha).</em></p>
+        </article>
+      </div>
+    </section>
+
+    <!-- PIPELINE ARCHITECTURE -->
+    <section id="architecture" class="section shell">
+      <div class="section-head">
+        <div>
+          <span class="section-tag mono">03 / ARCHITECTURE</span>
+          <h2>One persistent encode pipeline. Zero frame-copy waste.</h2>
+          <p class="section-desc">
+            Instead of spawning browsers, Electron helpers, or rebuilding encoders on every toggle,
+            Flux holds one D3D11 + Async NVENC session and fans the compressed bitstream straight to disk and network.
+          </p>
+        </div>
+      </div>
+
+      <ol class="pipeline">
+        <li>
+          <span class="pipe-num mono">01</span>
+          <h3>DXGI Desktop Dup</h3>
+          <p>Direct GPU surface capture at your target FPS with 1.2s resolution-change debounce and 5/60s driver safety guard.</p>
+        </li>
+        <li>
+          <span class="pipe-num mono">02</span>
+          <h3>4-Slot NV12 Ring</h3>
+          <p>GPU Video Processor converts BGRA &rarr; NV12 into 4 preallocated VRAM slots guarded by <code>IMFTrackedSample</code> callbacks.</p>
+        </li>
+        <li>
+          <span class="pipe-num mono">03</span>
+          <h3>Async NVENC MFT</h3>
+          <p>Single persistent hardware H.264 encoder fed via <code>IMFMediaEventGenerator</code>. Never leaks or tears down mid-session.</p>
+        </li>
+        <li>
+          <span class="pipe-num mono">04</span>
+          <h3>Native fMP4 Muxer</h3>
+          <p>Pure-Rust fragmented MP4 with real wall-clock PTS durations. Crash-safe recordings and refcounted replay ring.</p>
+        </li>
+        <li>
+          <span class="pipe-num mono">05</span>
+          <h3>Fan-Out Targets</h3>
+          <p>One bitstream drives Instant Replay, Continuous Recording, and RTMP/RTMPS streaming simultaneously. E-Core EcoQoS background threads.</p>
+        </li>
+      </ol>
+    </section>
+
+    <!-- STREAMING SETUP -->
+    <section id="streaming" class="section shell">
+      <div class="split-panel">
+        <div>
+          <span class="section-tag mono">04 / OBS-STYLE STREAMING</span>
+          <h2>Simple stream key by default. Multi-platform when you want it.</h2>
+          <p class="section-desc">
+            Pick one service just like OBS—<strong>YouTube</strong>, <strong>Twitch</strong>, <strong>Kick</strong>, or <strong>Custom RTMP</strong>—paste
+            your stream key, and hit <strong>Go Live</strong>. Flip the <strong>Single / Multi</strong> toggle in the Studio header whenever you
+            actually want simultaneous multistreaming.
+          </p>
+          <ul class="clean-list">
+            <li><strong>OBS-style Scenes &amp; Sources:</strong> switch between <em>Gameplay</em>, <em>Just Chatting</em>, and <em>Starting Soon</em>. Add Display Capture, Window Capture, Game Capture, Audio Output/Input, Text Overlay, Image Overlay, or Color Source with show/hide, lock, and z-order controls.</li>
+            <li><strong>Instant Stream Key flow:</strong> zero cloud setup. Click <em>Paste Key</em> and press <code>Alt+F12</code>.</li>
+            <li><strong>Optional Google / YouTube OAuth:</strong> real PKCE loopback sign-in pulls your YouTube ingest URL and stream key automatically (requires your own Google Cloud Desktop Client ID in Settings).</li>
+            <li><strong>No manual JSON editing:</strong> settings persist cleanly to <code>%LOCALAPPDATA%\Flux\flux_config.json</code> (or portable folder if present).</li>
+            <li><strong>Honest roadmap note:</strong> RTMP/RTMPS streaming is currently <em>H.264 video only</em> — AAC audio muxing and per-window WGC GPU capture are next on the roadmap.</li>
+          </ul>
+        </div>
+
+        <div class="hotkey-card">
+          <div class="card-head mono">GLOBAL HOTKEYS</div>
+          <div class="hk-row"><kbd>Alt + Z</kbd><span>Toggle slim overlay bar</span></div>
+          <div class="hk-row"><kbd>Alt + F10</kbd><span>Save instant replay clip</span></div>
+          <div class="hk-row"><kbd>Alt + F11</kbd><span>Start / stop recording</span></div>
+          <div class="hk-row"><kbd>Alt + F12</kbd><span>Go Live / stop streaming</span></div>
+          <div class="hk-row"><kbd>Ctrl + Alt + Q</kbd><span>Quit Flux completely</span></div>
+          <div class="hk-note mono">
+            Tip: NVIDIA Overlay also claims Alt+Z / Alt+F10. Disable In-Game Overlay or uninstall NVIDIA App so Flux owns those shortcuts.
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- INSTALL & DOWNLOAD CTA -->
+    <section id="install" class="section shell">
+      <div class="cta-box">
+        <div class="cta-left">
+          <span class="section-tag mono">05 / INSTALLER</span>
+          <h2>Ready to run clean as <span class="em">Flux</span>.</h2>
+          <p class="section-desc">
+            Standard Windows installer (<code>FluxSetup-1.0.0.exe</code>). Installs <code>Flux.exe</code> and
+            <code>flux-overlay.exe</code>, creates Start Menu and Desktop shortcuts, offers optional autostart,
+            includes a clean uninstaller, and labels itself <strong>Flux</strong> in Task Manager.
+          </p>
+
+          <div class="hero-actions">
+            <a href="downloads/FluxSetup-1.0.0.exe" download="FluxSetup-1.0.0.exe" class="btn btn-lg btn-primary" id="cta-download">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
+              <span>Download FluxSetup-1.0.0.exe</span>
+            </a>
+          </div>
+
+          <div class="hash-box mono">
+            <span class="hash-label">SHA-256</span>
+            <code id="sha256-text">Calculating / embedded on build...</code>
+            <button type="button" class="copy-btn" id="copy-hash">Copy</button>
+          </div>
+
+          <p class="smartscreen-note">
+            <strong>SmartScreen notice:</strong> This indie build is currently unsigned. Windows may show
+            <em>&ldquo;Windows protected your PC&rdquo;</em> — click <strong>More info &rarr; Run anyway</strong> after verifying the SHA-256 above.
+          </p>
+        </div>
+
+        <div class="tm-preview" aria-label="Task Manager preview">
+          <div class="tm-title mono">Task Manager &middot; Processes</div>
+          <div class="tm-header mono">
+            <span>Name</span>
+            <span>CPU</span>
+            <span>Memory</span>
+          </div>
+          <div class="tm-row active">
+            <span class="tm-app">
+              <img src="assets/flux.ico" alt="" width="18" height="18">
+              <strong>Flux</strong>
+            </span>
+            <span class="mono em">0.5%</span>
+            <span class="mono em">75.9 MB</span>
+          </div>
+          <div class="tm-row muted">
+            <span class="tm-app">
+              <img src="assets/flux.ico" alt="" width="18" height="18">
+              <span>Flux Studio <small>(only when open)</small></span>
+            </span>
+            <span class="mono">0.1%</span>
+            <span class="mono">16.2 MB</span>
+          </div>
+          <div class="tm-row dim">
+            <span class="tm-app">
+              <span class="nv-dot"></span>
+              <span>NVIDIA Overlay (6&ndash;10 procs)</span>
+            </span>
+            <span class="mono">0.6%</span>
+            <span class="mono">398&ndash;659 MB</span>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer shell">
+    <div class="footer-inner mono">
+      <span>FLUX v1.0.0 &middot; Native Rust / Win32 / NVENC</span>
+      <span><a href="https://github.com/QuanTaLPha06/Flux-" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none">github.com/QuanTaLPha06/Flux-</a> &middot; Windows 10 &amp; 11 (x64, NVIDIA GPU)</span>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

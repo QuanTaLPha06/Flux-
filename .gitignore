@@ -1,0 +1,15 @@
+# Rust build outputs & large local media/benchmarks
+target/
+*.mp4
+*.mkv
+*.flv
+*.log
+*.pdb
+*.ilk
+benchmark/
+smoke_test/
+dist/*.exe
+dist/*.dll
+flux_config.json
+.env
+.vercel/

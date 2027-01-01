@@ -1,0 +1,9 @@
+[package]
+name = "flux-muxer"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0"
+chrono = "0.4"
+flux-protocol = { path = "../flux-protocol" }

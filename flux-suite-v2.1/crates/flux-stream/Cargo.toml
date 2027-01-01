@@ -1,0 +1,11 @@
+[package]
+name = "flux-stream"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow = "1.0"
+crossbeam-channel = "0.5"
+flux-protocol = { path = "../flux-protocol" }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
