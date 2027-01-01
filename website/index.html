@@ -25,7 +25,7 @@
           <img src="assets/flux.ico" alt="" width="28" height="28">
         </span>
         <span class="brand-word">FLUX</span>
-        <span class="brand-ver">v1.0.0</span>
+        <span class="brand-ver">v1.1.0</span>
       </a>
       <nav class="nav" aria-label="Primary">
         <a href="#benchmarks">Benchmarks</a>
@@ -65,7 +65,7 @@
         </div>
 
         <div class="installer-meta mono">
-          <span>FluxSetup-1.0.0.exe</span>
+          <span>FluxSetup-1.1.0.exe</span>
           <span class="sep">/</span>
           <span id="meta-size">x64 Native Installer</span>
           <span class="sep">/</span>
@@ -349,7 +349,7 @@
           <span class="section-tag mono">05 / INSTALLER</span>
           <h2>Ready to run clean as <span class="em">Flux</span>.</h2>
           <p class="section-desc">
-            Standard Windows installer (<code>FluxSetup-1.0.0.exe</code>). Installs <code>Flux.exe</code> and
+            Standard Windows installer (<code>FluxSetup-1.1.0.exe</code>). Installs <code>Flux.exe</code> and
             <code>flux-overlay.exe</code>, creates Start Menu and Desktop shortcuts, offers optional autostart,
             includes a clean uninstaller, and labels itself <strong>Flux</strong> in Task Manager.
           </p>
@@ -411,7 +411,7 @@
 
   <footer class="footer shell">
     <div class="footer-inner mono">
-      <span>FLUX v1.0.0 &middot; Native Rust / Win32 / NVENC</span>
+      <span>FLUX v1.1.0 &middot; Native Rust / Win32 / NVENC</span>
       <span><a href="https://github.com/QuanTaLPha06/Flux-" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none">github.com/QuanTaLPha06/Flux-</a> &middot; Windows 10 &amp; 11 (x64, NVIDIA GPU)</span>
     </div>
   </footer>
@@ -420,10 +420,10 @@
   <div class="gate-modal" id="gate-modal" hidden role="dialog" aria-modal="true" aria-labelledby="gate-title">
     <div class="gate-card">
       <div class="gate-head mono">PRE-ALPHA SOFTWARE NOTICE</div>
-      <h3 id="gate-title">Before you download Flux v1.0.0</h3>
+      <h3 id="gate-title">Before you download Flux v1.1.0</h3>
       <ul class="gate-list">
-        <li><strong>Pre-alpha verification status:</strong> DPAPI credential storage, OAuth stdin transport, and 48 kHz AAC-LC fMP4 audio are verified locally; live RTMP ingest &amp; multi-game stress tests are still pending.</li>
-        <li><strong>Early benchmark only:</strong> The RAM/CPU comparison reflects one 60s RTX 5050 FiveM run (<code>n=1</code>). Expect variance across hardware and games.</li>
+        <li><strong>What&rsquo;s new in v1.1.0:</strong> Real per-window capture (<code>PrintWindow</code> isolated window feed — Discord, Brave, Spotify, etc.), 48 kHz stereo AAC-LC audio muxed into fMP4 &amp; RTMP, Windows DPAPI secret storage, OAuth stdin config, and persistent GDI UI cache (5.6 ms repaint).</li>
+        <li><strong>Early benchmark only:</strong> The RAM/CPU comparison reflects one 60s RTX 5050 FiveM run (<code>n=1</code>). Live RTMP ingest &amp; multi-game stress tests are still pending.</li>
         <li><strong>Unsigned executable:</strong> Windows SmartScreen may warn you before running. Always verify the SHA-256 checksum.</li>
         <li><strong>Live OAuth untested:</strong> Google / YouTube PKCE loopback has not yet been tested end-to-end against a live Google Cloud Client ID.</li>
       </ul>
@@ -433,7 +433,7 @@
       </label>
       <div class="gate-actions">
         <button type="button" class="btn btn-sm btn-ghost" id="gate-cancel">Cancel</button>
-        <a href="downloads/FluxSetup-1.0.0.exe" download="FluxSetup-1.0.0.exe" class="btn btn-sm btn-primary disabled" id="gate-proceed" aria-disabled="true">Download FluxSetup-1.0.0.exe</a>
+        <a href="downloads/FluxSetup-1.1.0.exe" download="FluxSetup-1.1.0.exe" class="btn btn-sm btn-primary disabled" id="gate-proceed" aria-disabled="true">Download FluxSetup-1.1.0.exe</a>
       </div>
     </div>
   </div>

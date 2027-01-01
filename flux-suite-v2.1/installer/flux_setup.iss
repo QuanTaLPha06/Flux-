@@ -2,7 +2,7 @@
 ; Compile with: D:\InnoSetup\ISCC.exe installer\flux_setup.iss
 
 #define MyAppName "Flux"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "1.1.0"
 #define MyAppPublisher "Flux Suite"
 #define MyAppExeName "Flux.exe"
 #define MyAppURL "https://flux-suite.local"

@@ -53,7 +53,7 @@ fn main() -> Result<()> {
 
     let config = AppConfig::load_or_create()?;
     let shared_config = Arc::new(Mutex::new(config.clone()));
-    println!("[flux-daemon] v1.0 Spike-Free NVENC MFT + Native fMP4 + Multistream");
+    println!("[flux-daemon] v1.1.0 Spike-Free NVENC MFT + AAC-LC + Window Capture + Native fMP4");
 
     encoder::init_media_foundation()?;
 
@@ -196,6 +196,64 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+enum ActiveCaptureMode {
+    Display,
+    Window(String),
+    SolidColor([u8; 3]), // BGR
+}
+
+fn parse_hex_bgr_bytes(hex: &str) -> [u8; 3] {
+    let h = hex.trim().trim_start_matches('#');
+    if h.len() != 6 {
+        return [0x17, 0x11, 0x0B];
+    }
+    let r = u8::from_str_radix(&h[0..2], 16).unwrap_or(0x0B);
+    let g = u8::from_str_radix(&h[2..4], 16).unwrap_or(0x11);
+    let b = u8::from_str_radix(&h[4..6], 16).unwrap_or(0x17);
+    [b, g, r]
+}
+
+fn resolve_active_capture_mode(cfg: &AppConfig) -> ActiveCaptureMode {
+    if let Some(sc) = cfg.scenes.get(cfg.active_scene_index) {
+        // First visible visual capture source in the scene stack wins!
+        for s in &sc.sources {
+            if !s.visible {
+                continue;
+            }
+            match s.kind {
+                flux_protocol::SourceKind::WindowCapture => {
+                    if !s.target_label.trim().is_empty() {
+                        return ActiveCaptureMode::Window(s.target_label.clone());
+                    }
+                }
+                flux_protocol::SourceKind::GameCapture => {
+                    if !s.target_label.trim().is_empty()
+                        && !s.target_label.eq_ignore_ascii_case("Auto Foreground Game")
+                        && !s.target_label.eq_ignore_ascii_case("Auto Foreground")
+                    {
+                        return ActiveCaptureMode::Window(s.target_label.clone());
+                    }
+                    return ActiveCaptureMode::Display;
+                }
+                flux_protocol::SourceKind::DisplayCapture => {
+                    return ActiveCaptureMode::Display;
+                }
+                _ => {}
+            }
+        }
+        // If no Display/Window/Game capture is visible, render full ColorSource background!
+        for s in sc.sources.iter().rev() {
+            if s.visible
+                && s.kind == flux_protocol::SourceKind::ColorSource
+                && s.anchor == flux_protocol::OverlayAnchor::Full
+            {
+                return ActiveCaptureMode::SolidColor(parse_hex_bgr_bytes(&s.color_hex));
+            }
+        }
+    }
+    ActiveCaptureMode::Display
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_spike_free_pipeline(
     mut config: AppConfig,
@@ -217,6 +275,9 @@ fn run_spike_free_pipeline(
 ) -> Result<()> {
     let mut capturer = DxgiCapturer::new(config.adapter_index, config.output_index)?;
     let (width, height) = capturer.dimensions();
+    let mut wgc_capturer: Option<crate::capture::wgc::WgcWindowCapturer> = None;
+    let mut solid_bgra_buf: Vec<u8> = Vec::new();
+    let mut last_logged_win: String = String::new();
     if let Ok(mut g) = shared_state.lock() {
         g.capture_width = width;
         g.capture_height = height;
@@ -467,9 +528,101 @@ fn run_spike_free_pipeline(
                 false
             };
 
-            let packets_opt = if skip_capture_for_debounce {
-                None
-            } else {
+            let active_mode = shared_config
+                .lock()
+                .map(|c| resolve_active_capture_mode(&c))
+                .unwrap_or(ActiveCaptureMode::Display);
+
+            let packets_opt = match active_mode {
+                ActiveCaptureMode::Window(ref win_label) => {
+                    if last_logged_win != *win_label {
+                        println!("[flux-capture] Switching to GPU WGC Window Capture: '{win_label}'");
+                        last_logged_win = win_label.clone();
+                    }
+                    if wgc_capturer.is_none() {
+                        wgc_capturer = crate::capture::wgc::WgcWindowCapturer::new(capturer.d3d_device())
+                            .map_err(|e| eprintln!("[flux-wgc] WgcWindowCapturer init failed: {e:#}"))
+                            .ok();
+                    }
+                    let p_opt = if want_preview {
+                        preview_writer.as_mut()
+                    } else {
+                        None
+                    };
+                    if let Some(ref mut wgc) = wgc_capturer {
+                        match wgc.acquire_gpu_frame(win_label) {
+                            Ok(Some((wgc_tex, sw, sh))) => {
+                                if p_opt.is_some() {
+                                    last_preview_write = Instant::now();
+                                }
+                                match capturer.convert_gpu_bgra_to_nv12(&wgc_tex, sw, sh, p_opt) {
+                                    Ok(Some(nv12_frame)) => {
+                                        match encoder.encode_nv12_frame(&nv12_frame, pts_ms) {
+                                            Ok(packets) => Some(packets),
+                                            Err(e) => {
+                                                eprintln!("[flux-enc] wgc encode error: {e:#}");
+                                                None
+                                            }
+                                        }
+                                    }
+                                    Ok(None) => encoder.drain_pending_outputs(pts_ms).ok().filter(|p| !p.is_empty()),
+                                    Err(e) => {
+                                        if last_dxgi_err_log.elapsed() >= Duration::from_secs(2) {
+                                            eprintln!("[flux-wgc] convert_gpu_bgra_to_nv12 error: {e:#}");
+                                            last_dxgi_err_log = Instant::now();
+                                        }
+                                        None
+                                    }
+                                }
+                            }
+                            Ok(None) => encoder.drain_pending_outputs(pts_ms).ok().filter(|p| !p.is_empty()),
+                            Err(e) => {
+                                if last_dxgi_err_log.elapsed() >= Duration::from_secs(2) {
+                                    eprintln!("[flux-wgc] acquire_gpu_frame error: {e:#}");
+                                    last_dxgi_err_log = Instant::now();
+                                }
+                                None
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                ActiveCaptureMode::SolidColor(bgr) => {
+                    if !last_logged_win.is_empty() {
+                        last_logged_win.clear();
+                    }
+                    let (cw_out, ch_out) = capturer.dimensions();
+                    let need = (cw_out as usize) * (ch_out as usize) * 4;
+                    if solid_bgra_buf.len() != need {
+                        solid_bgra_buf.resize(need, 0xFF);
+                    }
+                    for px in solid_bgra_buf.chunks_exact_mut(4) {
+                        px[0] = bgr[0];
+                        px[1] = bgr[1];
+                        px[2] = bgr[2];
+                        px[3] = 0xFF;
+                    }
+                    let p_opt = if want_preview { preview_writer.as_mut() } else { None };
+                    if p_opt.is_some() {
+                        last_preview_write = Instant::now();
+                    }
+                    match capturer.upload_bgra_to_nv12(&solid_bgra_buf, p_opt) {
+                        Ok(Some(nv12_frame)) => encoder.encode_nv12_frame(&nv12_frame, pts_ms).ok(),
+                        _ => encoder.drain_pending_outputs(pts_ms).ok().filter(|p| !p.is_empty()),
+                    }
+                }
+                ActiveCaptureMode::Display => {
+                    if !last_logged_win.is_empty() {
+                        if let Some(ref mut wgc) = wgc_capturer {
+                            wgc.stop();
+                        }
+                        println!("[flux-capture] Switched back to Display Capture");
+                        last_logged_win.clear();
+                    }
+                    if skip_capture_for_debounce {
+                        None
+                    } else {
                 let p_opt = if want_preview {
                     preview_writer.as_mut()
                 } else {
@@ -582,6 +735,8 @@ fn run_spike_free_pipeline(
                     }
                     None
                 }
+            }
+            }
             }
             };
 
@@ -726,8 +881,19 @@ fn run_spike_free_pipeline(
                     }
                 }
             } else {
-                // Keep audio channel drained cleanly while capture is idle/paused
-                while audio_rx.try_recv().is_ok() {}
+                // Always keep AAC audio flowing into active recordings/streams even when WGC/DXGI
+                // holds a static window frame!
+                let rep_on = replay_enabled.load(Ordering::Relaxed);
+                let rec_on = recording_active.load(Ordering::Relaxed);
+                let live_on = streaming_active.load(Ordering::Relaxed);
+                while let Ok(apkt) = audio_rx.try_recv() {
+                    if sps_synced && (rep_on || rec_on) {
+                        ring.push_audio_packet(&apkt);
+                    }
+                    if live_on {
+                        multistream.broadcast_audio(&apkt);
+                    }
+                }
             }
         } else {
             thread::sleep(Duration::from_millis(100));

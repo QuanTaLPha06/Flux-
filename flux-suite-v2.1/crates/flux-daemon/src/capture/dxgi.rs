@@ -65,6 +65,8 @@ pub struct DxgiCapturer {
     next_slot: usize,
     ring_full_skips: u64,
     duplication: Option<IDXGIOutputDuplication>,
+    bgra_upload_tex: Option<ID3D11Texture2D>,
+    bgra_staging_tex: Option<ID3D11Texture2D>,
     width: u32,
     height: u32,
 }
@@ -203,6 +205,8 @@ impl DxgiCapturer {
                 next_slot: 0,
                 ring_full_skips: 0,
                 duplication: Some(duplication),
+                bgra_upload_tex: None,
+                bgra_staging_tex: None,
                 width,
                 height,
             })
@@ -409,6 +413,370 @@ impl DxgiCapturer {
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => Ok(None),
                 Err(e) => Err(e.into()),
             }
+        }
+    }
+
+    /// Converts ANY GPU BGRA texture (e.g. from `Windows.Graphics.Capture` for Discord/Chrome/apps)
+    /// directly into the 4-slot NV12 VRAM ring with aspect-preserved letterboxing — ZERO CPU copy!
+    pub fn convert_gpu_bgra_to_nv12(
+        &mut self,
+        bgra_tex: &ID3D11Texture2D,
+        src_w: u32,
+        src_h: u32,
+        preview_writer: Option<&mut PreviewShmWriter>,
+    ) -> Result<Option<Nv12Frame>> {
+        let slot_idx = match self.find_free_slot() {
+            Some(idx) => idx,
+            None => {
+                self.ring_full_skips += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                return Ok(None);
+            }
+        };
+
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            bgra_tex.GetDesc(&mut desc);
+            let tw = desc.Width.max(1);
+            let th = desc.Height.max(1);
+            let valid_w = src_w.clamp(1, tw);
+            let valid_h = src_h.clamp(1, th);
+
+            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+
+            let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+            self.video_device
+                .CreateVideoProcessorInputView(
+                    bgra_tex,
+                    &self.vp_enum,
+                    &in_view_desc,
+                    Some(&mut in_view),
+                )
+                .context("WGC CreateVideoProcessorInputView failed")?;
+
+            // Aspect-preserving letterbox rects on main encoder output
+            let scale = (self.width as f64 / valid_w as f64).min(self.height as f64 / valid_h as f64);
+            let fit_w = ((valid_w as f64 * scale).round() as i32).clamp(1, self.width as i32);
+            let fit_h = ((valid_h as f64 * scale).round() as i32).clamp(1, self.height as i32);
+            let dx = (self.width as i32 - fit_w) / 2;
+            let dy = (self.height as i32 - fit_h) / 2;
+            let src_rect = windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: valid_w as i32,
+                bottom: valid_h as i32,
+            };
+            let dst_rect = windows::Win32::Foundation::RECT {
+                left: dx,
+                top: dy,
+                right: dx + fit_w,
+                bottom: dy + fit_h,
+            };
+            self.video_context
+                .VideoProcessorSetStreamSourceRect(&self.video_processor, 0, true, Some(&src_rect));
+            self.video_context
+                .VideoProcessorSetStreamDestRect(&self.video_processor, 0, true, Some(&dst_rect));
+
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: std::mem::ManuallyDrop::new(in_view),
+                ..Default::default()
+            }];
+            let slot = &self.nv12_slots[slot_idx];
+            let blt_res = self
+                .video_context
+                .VideoProcessorBlt(&self.video_processor, &slot.output_view, 0, &streams)
+                .context("WGC VideoProcessorBlt failed");
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            // Reset rects so DXGI Display Capture keeps using full canvas seamlessly
+            self.video_context
+                .VideoProcessorSetStreamSourceRect(&self.video_processor, 0, false, None);
+            self.video_context
+                .VideoProcessorSetStreamDestRect(&self.video_processor, 0, false, None);
+            blt_res?;
+
+            if let Some(writer) = preview_writer {
+                if let (
+                    Some(ref p_enum),
+                    Some(ref p_vp),
+                    Some(ref p_tex),
+                    Some(ref p_out),
+                    Some(ref p_stg),
+                ) = (
+                    &self.preview_vp_enum,
+                    &self.preview_vp,
+                    &self.preview_tex,
+                    &self.preview_out_view,
+                    &self.preview_staging,
+                ) {
+                    let mut p_in_view: Option<ID3D11VideoProcessorInputView> = None;
+                    if self
+                        .video_device
+                        .CreateVideoProcessorInputView(
+                            bgra_tex,
+                            p_enum,
+                            &in_view_desc,
+                            Some(&mut p_in_view),
+                        )
+                        .is_ok()
+                    {
+                        let p_scale = (self.preview_w as f64 / valid_w as f64)
+                            .min(self.preview_h as f64 / valid_h as f64);
+                        let pfw = ((valid_w as f64 * p_scale).round() as i32)
+                            .clamp(1, self.preview_w as i32);
+                        let pfh = ((valid_h as f64 * p_scale).round() as i32)
+                            .clamp(1, self.preview_h as i32);
+                        let pdx = (self.preview_w as i32 - pfw) / 2;
+                        let pdy = (self.preview_h as i32 - pfh) / 2;
+                        let pdst = windows::Win32::Foundation::RECT {
+                            left: pdx,
+                            top: pdy,
+                            right: pdx + pfw,
+                            bottom: pdy + pfh,
+                        };
+                        self.video_context
+                            .VideoProcessorSetStreamSourceRect(p_vp, 0, true, Some(&src_rect));
+                        self.video_context
+                            .VideoProcessorSetStreamDestRect(p_vp, 0, true, Some(&pdst));
+                        let mut p_streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                            Enable: true.into(),
+                            pInputSurface: std::mem::ManuallyDrop::new(p_in_view),
+                            ..Default::default()
+                        }];
+                        let p_res =
+                            self.video_context
+                                .VideoProcessorBlt(p_vp, p_out, 0, &p_streams);
+                        std::mem::ManuallyDrop::drop(&mut p_streams[0].pInputSurface);
+                        self.video_context
+                            .VideoProcessorSetStreamSourceRect(p_vp, 0, false, None);
+                        self.video_context
+                            .VideoProcessorSetStreamDestRect(p_vp, 0, false, None);
+                        if p_res.is_ok() {
+                            self._context.CopyResource(p_stg, p_tex);
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            if self
+                                ._context
+                                .Map(p_stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                .is_ok()
+                            {
+                                writer.write_bgra(
+                                    mapped.pData as *const u8,
+                                    mapped.RowPitch as usize,
+                                    self.preview_w,
+                                    self.preview_h,
+                                    valid_w,
+                                    valid_h,
+                                );
+                                self._context.Unmap(p_stg, 0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(Some(Nv12Frame {
+                texture: slot.texture.clone(),
+                in_flight: Arc::clone(&slot.in_flight),
+            }))
+        }
+    }
+
+    /// Uploads a CPU-captured BGRA frame (e.g. `Window Capture` via `PrintWindow` or solid `Color Source`)
+    /// into the lazy GPU upload texture, runs the exact same GPU `VideoProcessorBlt` -> NV12 VRAM ring,
+    /// and optionally writes the downscaled preview surface.
+    pub fn upload_bgra_to_nv12(
+        &mut self,
+        bgra_bytes: &[u8],
+        preview_writer: Option<&mut PreviewShmWriter>,
+    ) -> Result<Option<Nv12Frame>> {
+        let slot_idx = match self.find_free_slot() {
+            Some(idx) => idx,
+            None => {
+                self.ring_full_skips += 1;
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                return Ok(None);
+            }
+        };
+
+        unsafe {
+            if self.bgra_upload_tex.is_none() || self.bgra_staging_tex.is_none() {
+                let def_desc = D3D11_TEXTURE2D_DESC {
+                    Width: self.width,
+                    Height: self.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_DEFAULT,
+                    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+                    CPUAccessFlags: 0,
+                    MiscFlags: 0,
+                };
+                let mut tex: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&def_desc, None, Some(&mut tex))
+                    .context("bgra_upload_tex CreateTexture2D failed")?;
+                self.bgra_upload_tex = tex;
+
+                let stg_desc = D3D11_TEXTURE2D_DESC {
+                    Width: self.width,
+                    Height: self.height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: windows::Win32::Graphics::Direct3D11::D3D11_CPU_ACCESS_WRITE.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut stg: Option<ID3D11Texture2D> = None;
+                self.device
+                    .CreateTexture2D(&stg_desc, None, Some(&mut stg))
+                    .context("bgra_staging_tex CreateTexture2D failed")?;
+                self.bgra_staging_tex = stg;
+            }
+            let bgra_tex = self.bgra_upload_tex.as_ref().context("Null BGRA upload texture")?;
+            let stg_tex = self.bgra_staging_tex.as_ref().context("Null BGRA staging texture")?;
+            let src_pitch = (self.width as usize) * 4;
+            let expected = src_pitch * (self.height as usize);
+            if bgra_bytes.len() < expected {
+                return Ok(None);
+            }
+
+            // Copy row-by-row into CPU-writable staging texture (zero deferred UpdateSubresource buffering!)
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self._context
+                .Map(
+                    stg_tex,
+                    0,
+                    windows::Win32::Graphics::Direct3D11::D3D11_MAP_WRITE,
+                    0,
+                    Some(&mut mapped),
+                )
+                .context("bgra_staging_tex Map failed")?;
+            let dst_pitch = mapped.RowPitch as usize;
+            let dst_base = mapped.pData as *mut u8;
+            if dst_pitch == src_pitch {
+                std::ptr::copy_nonoverlapping(bgra_bytes.as_ptr(), dst_base, expected);
+            } else {
+                for row in 0..self.height as usize {
+                    std::ptr::copy_nonoverlapping(
+                        bgra_bytes.as_ptr().add(row * src_pitch),
+                        dst_base.add(row * dst_pitch),
+                        src_pitch,
+                    );
+                }
+            }
+            self._context.Unmap(stg_tex, 0);
+            self._context.CopyResource(bgra_tex, stg_tex);
+
+            let in_view_desc = D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC {
+                FourCC: 0,
+                ViewDimension: D3D11_VPIV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0 {
+                    Texture2D: D3D11_TEX2D_VPIV {
+                        MipSlice: 0,
+                        ArraySlice: 0,
+                    },
+                },
+            };
+
+            let mut in_view: Option<ID3D11VideoProcessorInputView> = None;
+            self.video_device
+                .CreateVideoProcessorInputView(
+                    bgra_tex,
+                    &self.vp_enum,
+                    &in_view_desc,
+                    Some(&mut in_view),
+                )
+                .context("Window CreateVideoProcessorInputView failed")?;
+            let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                Enable: true.into(),
+                pInputSurface: std::mem::ManuallyDrop::new(in_view),
+                ..Default::default()
+            }];
+            let slot = &self.nv12_slots[slot_idx];
+            let blt_res = self
+                .video_context
+                .VideoProcessorBlt(&self.video_processor, &slot.output_view, 0, &streams)
+                .context("Window VideoProcessorBlt failed");
+            std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
+            blt_res?;
+
+            if let Some(writer) = preview_writer {
+                if let (
+                    Some(ref p_enum),
+                    Some(ref p_vp),
+                    Some(ref p_tex),
+                    Some(ref p_out),
+                    Some(ref p_stg),
+                ) = (
+                    &self.preview_vp_enum,
+                    &self.preview_vp,
+                    &self.preview_tex,
+                    &self.preview_out_view,
+                    &self.preview_staging,
+                ) {
+                    let mut p_in_view: Option<ID3D11VideoProcessorInputView> = None;
+                    if self
+                        .video_device
+                        .CreateVideoProcessorInputView(
+                            bgra_tex,
+                            p_enum,
+                            &in_view_desc,
+                            Some(&mut p_in_view),
+                        )
+                        .is_ok()
+                    {
+                        let mut p_streams = [D3D11_VIDEO_PROCESSOR_STREAM {
+                            Enable: true.into(),
+                            pInputSurface: std::mem::ManuallyDrop::new(p_in_view),
+                            ..Default::default()
+                        }];
+                        let p_res = self.video_context.VideoProcessorBlt(
+                            p_vp,
+                            p_out,
+                            0,
+                            &p_streams,
+                        );
+                        std::mem::ManuallyDrop::drop(&mut p_streams[0].pInputSurface);
+                        if p_res.is_ok() {
+                            self._context.CopyResource(p_stg, p_tex);
+                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                            if self
+                                ._context
+                                .Map(p_stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+                                .is_ok()
+                            {
+                                writer.write_bgra(
+                                    mapped.pData as *const u8,
+                                    mapped.RowPitch as usize,
+                                    self.preview_w,
+                                    self.preview_h,
+                                    self.width,
+                                    self.height,
+                                );
+                                self._context.Unmap(p_stg, 0);
+                            }
+                        }
+                    }
+                }
+            }
+
+            Ok(Some(Nv12Frame {
+                texture: slot.texture.clone(),
+                in_flight: Arc::clone(&slot.in_flight),
+            }))
         }
     }
 

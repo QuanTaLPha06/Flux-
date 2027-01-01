@@ -15,7 +15,7 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HGLOBAL, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
+    CreateSolidBrush, DeleteObject, DrawTextW, Ellipse, EndPaint, FillRect,
     InvalidateRect, Rectangle, RoundRect, SelectObject, SetBkMode, SetTextColor, DRAW_TEXT_FORMAT,
     DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     HBITMAP, HBRUSH, HDC, HFONT, HPEN, PAINTSTRUCT, PS_SOLID, SRCCOPY, TRANSPARENT,
@@ -231,7 +231,6 @@ struct UiState {
     enum_sources: EnumeratedSources,
     toast: Option<(String, std::time::Instant)>,
     hitboxes: Vec<HitBox>,
-    status_tick: u32,
 }
 
 static STATE: std::sync::OnceLock<Arc<Mutex<UiState>>> = std::sync::OnceLock::new();
@@ -259,7 +258,6 @@ fn ui() -> &'static Arc<Mutex<UiState>> {
             enum_sources: EnumeratedSources::default(),
             toast: None,
             hitboxes: Vec::new(),
-            status_tick: 0,
         }))
     })
 }
