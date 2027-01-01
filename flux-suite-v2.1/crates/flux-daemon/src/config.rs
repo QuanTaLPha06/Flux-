@@ -270,6 +270,17 @@ impl AppConfig {
             let clean = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
             let mut cfg: Self = serde_json::from_str(clean)?;
             cfg.ensure_custom_slot();
+            // Detect legacy plaintext secrets so we immediately migrate them to DPAPI on disk
+            let had_plaintext = !crate::secrets::is_protected(&cfg.google_oauth_client_secret)
+                || cfg.stream_targets.iter().any(|t| !crate::secrets::is_protected(&t.stream_key));
+            cfg.google_oauth_client_secret =
+                crate::secrets::unprotect_secret(&cfg.google_oauth_client_secret).unwrap_or_default();
+            for t in &mut cfg.stream_targets {
+                t.stream_key = crate::secrets::unprotect_secret(&t.stream_key).unwrap_or_default();
+            }
+            if had_plaintext {
+                let _ = cfg.save();
+            }
             return Ok(cfg);
         }
         let cfg = Self::default();
@@ -310,7 +321,14 @@ impl AppConfig {
                 let _ = fs::create_dir_all(parent);
             }
         }
-        fs::write(&path, serde_json::to_string_pretty(self)?)?;
+        // Encrypt stream keys & OAuth client secret with Windows DPAPI before writing to disk
+        let mut on_disk = self.clone();
+        on_disk.google_oauth_client_secret =
+            crate::secrets::protect_secret(&on_disk.google_oauth_client_secret)?;
+        for t in &mut on_disk.stream_targets {
+            t.stream_key = crate::secrets::protect_secret(&t.stream_key)?;
+        }
+        fs::write(&path, serde_json::to_string_pretty(&on_disk)?)?;
         Ok(())
     }
 

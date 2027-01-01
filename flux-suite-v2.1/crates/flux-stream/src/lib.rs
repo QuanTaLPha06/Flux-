@@ -4,15 +4,20 @@ pub mod rtmp;
 
 use anyhow::Result;
 use crossbeam_channel::{bounded, Sender};
-use flux_protocol::{EncodedPacket, StreamTargetConfig, StreamTargetHealth};
+use flux_protocol::{EncodedAudioPacket, EncodedPacket, StreamTargetConfig, StreamTargetHealth};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
 use std::thread::{self, JoinHandle};
 
+pub enum RtmpMediaPacket {
+    Video(EncodedPacket),
+    Audio(EncodedAudioPacket),
+}
+
 struct TargetWorker {
-    tx: Sender<EncodedPacket>,
+    tx: Sender<RtmpMediaPacket>,
     handle: JoinHandle<()>,
 }
 
@@ -21,6 +26,7 @@ pub struct MultistreamHub {
     workers: Vec<TargetWorker>,
     health: Arc<Mutex<Vec<StreamTargetHealth>>>,
     sps_pps: Arc<Mutex<Option<(Vec<u8>, Vec<u8>)>>>,
+    audio_cfg: Arc<Mutex<Option<Vec<u8>>>>,
 }
 
 impl MultistreamHub {
@@ -30,12 +36,19 @@ impl MultistreamHub {
             workers: Vec::new(),
             health: Arc::new(Mutex::new(Vec::new())),
             sps_pps: Arc::new(Mutex::new(None)),
+            audio_cfg: Arc::new(Mutex::new(None)),
         }
     }
 
     pub fn set_sps_pps(&self, sps: Vec<u8>, pps: Vec<u8>) {
         if let Ok(mut g) = self.sps_pps.lock() {
             *g = Some((sps, pps));
+        }
+    }
+
+    pub fn set_audio_config(&self, audio_specific_config: Vec<u8>) {
+        if let Ok(mut g) = self.audio_cfg.lock() {
+            *g = Some(audio_specific_config);
         }
     }
 
@@ -71,15 +84,24 @@ impl MultistreamHub {
         }
 
         for (idx, target) in enabled.into_iter().enumerate() {
-            let (tx, rx) = bounded::<EncodedPacket>(90);
+            let (tx, rx) = bounded::<RtmpMediaPacket>(180);
             let active_flag = Arc::clone(&self.active);
             let health_ref = Arc::clone(&self.health);
             let sps_ref = Arc::clone(&self.sps_pps);
+            let audio_ref = Arc::clone(&self.audio_cfg);
 
             let handle = thread::Builder::new()
                 .name(format!("flux-rtmp-{}", target.name))
                 .spawn(move || {
-                    rtmp::run_rtmp_target_loop(idx, target, rx, sps_ref, active_flag, health_ref);
+                    rtmp::run_rtmp_target_loop(
+                        idx,
+                        target,
+                        rx,
+                        sps_ref,
+                        audio_ref,
+                        active_flag,
+                        health_ref,
+                    );
                 })?;
 
             self.workers.push(TargetWorker { tx, handle });
@@ -92,13 +114,22 @@ impl MultistreamHub {
             return;
         }
         for (idx, w) in self.workers.iter().enumerate() {
-            if w.tx.try_send(packet.clone()).is_err() {
+            if w.tx.try_send(RtmpMediaPacket::Video(packet.clone())).is_err() {
                 if let Ok(mut g) = self.health.lock() {
                     if let Some(h) = g.get_mut(idx) {
                         h.dropped_frames += 1;
                     }
                 }
             }
+        }
+    }
+
+    pub fn broadcast_audio(&self, packet: &EncodedAudioPacket) {
+        if !self.is_active() {
+            return;
+        }
+        for w in &self.workers {
+            let _ = w.tx.try_send(RtmpMediaPacket::Audio(packet.clone()));
         }
     }
 

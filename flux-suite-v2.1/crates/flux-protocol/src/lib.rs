@@ -124,6 +124,40 @@ pub struct EncodedPacket {
     pub data: Arc<[u8]>,
 }
 
+/// Zero-copy encoded AAC-LC raw access unit (no ADTS header).
+#[derive(Debug, Clone)]
+pub struct EncodedAudioPacket {
+    pub pts_ms: u64,
+    pub duration_samples: u32,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub data: Arc<[u8]>,
+}
+
+/// ISO/IEC 14496-3 AudioSpecificConfig (2 bytes) for AAC-LC (object type 2).
+pub fn build_aac_audio_specific_config(sample_rate: u32, channels: u16) -> [u8; 2] {
+    let sr_idx: u8 = match sample_rate {
+        96_000 => 0,
+        88_200 => 1,
+        64_000 => 2,
+        48_000 => 3,
+        44_100 => 4,
+        32_000 => 5,
+        24_000 => 6,
+        22_050 => 7,
+        16_000 => 8,
+        12_000 => 9,
+        11_025 => 10,
+        8_000 => 11,
+        _ => 3, // default 48 kHz
+    };
+    let ch = (channels as u8).clamp(1, 8);
+    // 5 bits object type (2 = AAC-LC), 4 bits sample rate index, 4 bits channel config, 3 bits 0
+    let b0 = (2 << 3) | (sr_idx >> 1);
+    let b1 = ((sr_idx & 1) << 7) | (ch << 3);
+    [b0, b1]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonStateSnapshot {
     pub replay_enabled: bool,

@@ -9,6 +9,7 @@ mod ipc;
 mod overlay_launcher;
 mod power;
 mod preview;
+mod secrets;
 mod sources;
 mod telemetry;
 mod tray;
@@ -92,6 +93,8 @@ fn main() -> Result<()> {
     }));
 
     let (cmd_tx, cmd_rx): (Sender<DaemonCommand>, Receiver<DaemonCommand>) = bounded(32);
+    let (audio_tx, audio_rx) = bounded::<flux_protocol::EncodedAudioPacket>(256);
+    let audio_asc: Arc<Mutex<Option<(u32, u16, Vec<u8>)>>> = Arc::new(Mutex::new(None));
 
     // 1. Named Pipe IPC server (E-Core EcoQoS)
     let ipc_running = Arc::clone(&running);
@@ -106,15 +109,23 @@ fn main() -> Result<()> {
             let _ = IpcServer::new(ipc_running, ipc_state, ipc_cfg, ipc_ping, daemon_epoch, ipc_cmd_tx).run();
         })?;
 
-    // 2. Event-driven WASAPI Loopback (E-Core EcoQoS, 0% polling, live peak meter)
+    // 2. Event-driven WASAPI Loopback -> AAC-LC encoder (E-Core EcoQoS, live peak meter)
     let audio_running = Arc::clone(&running);
     let audio_muted = Arc::clone(&desktop_muted);
     let audio_lvl = Arc::clone(&audio_level_bits);
+    let audio_asc_w = Arc::clone(&audio_asc);
     let audio_handle = thread::Builder::new()
         .name("flux-audio".into())
         .spawn(move || {
             power::set_current_thread_eco_qos();
-            let _ = audio::run_event_driven_loopback(audio_running, audio_muted, audio_lvl);
+            let _ = audio::run_event_driven_loopback(
+                audio_running,
+                audio_muted,
+                audio_lvl,
+                audio_tx,
+                audio_asc_w,
+                daemon_epoch,
+            );
         })?;
 
     // 3. Single Persistent GPU Pipeline (DXGI -> GPU NV12 -> Persistent NVENC MFT -> Native fMP4 + Multistream)
@@ -130,6 +141,7 @@ fn main() -> Result<()> {
     let w_state = Arc::clone(&shared_state);
     let w_shared_cfg = Arc::clone(&shared_config);
     let w_cfg = config.clone();
+    let w_audio_asc = Arc::clone(&audio_asc);
 
     let worker_handle = thread::Builder::new()
         .name("flux-gpu-pipeline".into())
@@ -149,6 +161,8 @@ fn main() -> Result<()> {
                 daemon_epoch,
                 w_state,
                 cmd_rx,
+                audio_rx,
+                w_audio_asc,
             ) {
                 eprintln!("[flux-gpu-pipeline] Fatal error: {e:#}");
             }
@@ -198,6 +212,8 @@ fn run_spike_free_pipeline(
     daemon_epoch: Instant,
     shared_state: Arc<Mutex<DaemonStateSnapshot>>,
     cmd_rx: Receiver<DaemonCommand>,
+    audio_rx: Receiver<flux_protocol::EncodedAudioPacket>,
+    audio_asc: Arc<Mutex<Option<(u32, u16, Vec<u8>)>>>,
 ) -> Result<()> {
     let mut capturer = DxgiCapturer::new(config.adapter_index, config.output_index)?;
     let (width, height) = capturer.dimensions();
@@ -229,6 +245,7 @@ fn run_spike_free_pipeline(
     )?;
 
     let mut multistream = MultistreamHub::new();
+    let mut audio_synced = false;
     let mut overlay_ctrl = OverlayProcessController::new();
     let mut cpu_meter = telemetry::ProcessCpuMeter::new();
     let mut continuous_file: Option<BufWriter<File>> = None;
@@ -650,6 +667,15 @@ fn run_spike_free_pipeline(
             }
 
             if let Some(packets) = packets_opt {
+                if !audio_synced {
+                    if let Ok(g) = audio_asc.lock() {
+                        if let Some((sr, ch, ref asc)) = *g {
+                            ring.set_audio_config(sr, ch, asc.clone());
+                            multistream.set_audio_config(asc.clone());
+                            audio_synced = true;
+                        }
+                    }
+                }
                 if !sps_synced {
                     if let Some((sps, pps)) = encoder.sps_pps() {
                         ring.set_sps_pps(sps, pps);
@@ -676,6 +702,16 @@ fn run_spike_free_pipeline(
                 let rec_on = recording_active.load(Ordering::Relaxed);
                 let live_on = streaming_active.load(Ordering::Relaxed);
 
+                // Drain encoded AAC-LC audio frames into both fMP4 muxer & RTMP hub
+                while let Ok(apkt) = audio_rx.try_recv() {
+                    if sps_synced && (rep_on || rec_on) {
+                        ring.push_audio_packet(&apkt);
+                    }
+                    if live_on {
+                        multistream.broadcast_audio(&apkt);
+                    }
+                }
+
                 for pkt in &packets {
                     if rep_on || rec_on {
                         if let Ok(Some(frag_bytes)) = ring.push_packet(pkt, rep_on) {
@@ -689,6 +725,9 @@ fn run_spike_free_pipeline(
                         multistream.broadcast(pkt);
                     }
                 }
+            } else {
+                // Keep audio channel drained cleanly while capture is idle/paused
+                while audio_rx.try_recv().is_ok() {}
             }
         } else {
             thread::sleep(Duration::from_millis(100));

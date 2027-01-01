@@ -14,6 +14,10 @@
 <body>
   <div class="scanline-grid" aria-hidden="true"></div>
 
+  <div class="alpha-banner mono">
+    PRE-ALPHA &middot; DPAPI &amp; AAC-LC audio added (live RTMP &amp; multi-game stress tests pending) &middot; Preliminary n=1 RTX 5050 data
+  </div>
+
   <header class="topbar">
     <div class="shell topbar-inner">
       <a href="#top" class="brand">
@@ -30,9 +34,9 @@
         <a href="#streaming">Streaming</a>
         <a href="https://github.com/QuanTaLPha06/Flux-" target="_blank" rel="noopener">GitHub</a>
       </nav>
-      <a href="downloads/FluxSetup-1.0.0.exe" download="FluxSetup-1.0.0.exe" class="btn btn-sm btn-primary">
-        <span>Download .exe</span>
-      </a>
+      <button type="button" class="btn btn-sm btn-primary js-gated-dl">
+        <span>Pre-Alpha .exe</span>
+      </button>
     </div>
   </header>
 
@@ -42,21 +46,22 @@
       <div class="hero-copy">
         <div class="eyebrow">
           <span class="signal-dot"></span>
-          <span>WINDOWS 10 / 11 &middot; NATIVE RUST &middot; ASYNC NVENC</span>
+          <span>PRE-ALPHA &middot; WINDOWS 10 / 11 &middot; NATIVE RUST &middot; NVENC</span>
         </div>
-        <h1>Capture at 60&nbsp;fps.<br>Leave 500&nbsp;MB on the table.</h1>
+        <h1>Lightweight Windows capture.<br>Tested honestly in the open.</h1>
         <p class="lead">
-          Flux replaces bloated capture overlays with a single native Win32 engine.
-          Zero-copy DXGI to NV12 VRAM ring, persistent hardware NVENC, native fragmented MP4 replay,
-          and an OBS-style Studio that drops to <strong>0&nbsp;MB</strong> the instant you close it.
+          Flux is an experimental native Win32 capture, instant-replay, and streaming engine built around a single
+          DXGI &rarr; NV12 VRAM ring &rarr; Async NVENC pipeline. Preliminary single-run testing on one RTX 5050 laptop
+          preliminary single-run testing on one RTX 5050 laptop looks promising, and Windows DPAPI + AAC-LC audio
+          are now wired, but <strong>live RTMP ingest testing and multi-game stress passes are still pending</strong>.
         </p>
 
         <div class="hero-actions">
-          <a href="downloads/FluxSetup-1.0.0.exe" download="FluxSetup-1.0.0.exe" class="btn btn-lg btn-primary" id="hero-download">
+          <button type="button" class="btn btn-lg btn-primary js-gated-dl" id="hero-download">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
-            <span>Download Flux for Windows</span>
-          </a>
-          <a href="#benchmarks" class="btn btn-lg btn-ghost">See FiveM Benchmarks</a>
+            <span>Pre-Alpha Download (Windows)</span>
+          </button>
+          <a href="#benchmarks" class="btn btn-lg btn-ghost">View Preliminary Data (n=1)</a>
         </div>
 
         <div class="installer-meta mono">
@@ -161,12 +166,12 @@
     <section id="benchmarks" class="section shell">
       <div class="section-head">
         <div>
-          <span class="section-tag mono">01 / ACTIVE-VS-ACTIVE BENCHMARK</span>
-          <h2>Measured against active NVIDIA Instant Replay.</h2>
+          <span class="section-tag mono">01 / PRELIMINARY DATA (n=1, SINGLE LAPTOP)</span>
+          <h2>One early 60s run vs. active NVIDIA Instant Replay.</h2>
           <p class="section-desc">
-            No idle-vs-active tricks. Both sides actively ran replay buffering at 1920&times;1080@60 during live FiveM gameplay
-            on the same RTX 5050 laptop (<code>-NoSmi</code>, sequential runs to avoid encoder contention). We also break out
-            <code>nvcontainer</code> separately for an honest full-stack view.
+            Treat these numbers as an early signal, <strong>not a guaranteed benchmark</strong>. They come from one
+            60-second sequential run per tool on one RTX 5050 laptop during FiveM gameplay (<code>-NoSmi</code>).
+            Multi-run and multi-game verification passes are pending before beta.
           </p>
         </div>
         <div class="segmented" role="tablist" aria-label="Benchmark metric">
@@ -254,9 +259,9 @@
           <p>Hardware-downscaled BGRA shared-memory preview (&le;20 fps) runs only while Studio is open and visible — 0% preview GPU overhead during gameplay when minimized or closed.</p>
         </article>
         <article class="cap-card">
-          <span class="cap-tag mono">AUDIO METER</span>
-          <h3>Real-time WASAPI loopback</h3>
-          <p>Event-driven desktop audio capture drives the 24-segment peak meter with quick click-to-mute toggles. <em>Note: AAC audio muxing into MP4/RTMP is not wired yet (video-only pre-alpha).</em></p>
+          <span class="cap-tag mono">AUDIO ENGINE</span>
+          <h3>48 kHz AAC-LC + peak meter</h3>
+          <p>Event-driven WASAPI desktop loopback feeds both the 24-segment Studio peak meter and Windows&rsquo; built-in AAC-LC encoder (160 kbps stereo) muxed into fMP4 &amp; RTMP.</p>
         </article>
       </div>
     </section>
@@ -350,10 +355,10 @@
           </p>
 
           <div class="hero-actions">
-            <a href="downloads/FluxSetup-1.0.0.exe" download="FluxSetup-1.0.0.exe" class="btn btn-lg btn-primary" id="cta-download">
+            <button type="button" class="btn btn-lg btn-primary js-gated-dl" id="cta-download">
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 21h14"/></svg>
-              <span>Download FluxSetup-1.0.0.exe</span>
-            </a>
+              <span>Pre-Alpha Installer (Read Notice)</span>
+            </button>
           </div>
 
           <div class="hash-box mono">
@@ -410,6 +415,28 @@
       <span><a href="https://github.com/QuanTaLPha06/Flux-" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:none">github.com/QuanTaLPha06/Flux-</a> &middot; Windows 10 &amp; 11 (x64, NVIDIA GPU)</span>
     </div>
   </footer>
+
+  <!-- Pre-Alpha Download Gate Modal -->
+  <div class="gate-modal" id="gate-modal" hidden role="dialog" aria-modal="true" aria-labelledby="gate-title">
+    <div class="gate-card">
+      <div class="gate-head mono">PRE-ALPHA SOFTWARE NOTICE</div>
+      <h3 id="gate-title">Before you download Flux v1.0.0</h3>
+      <ul class="gate-list">
+        <li><strong>Pre-alpha verification status:</strong> DPAPI credential storage, OAuth stdin transport, and 48 kHz AAC-LC fMP4 audio are verified locally; live RTMP ingest &amp; multi-game stress tests are still pending.</li>
+        <li><strong>Early benchmark only:</strong> The RAM/CPU comparison reflects one 60s RTX 5050 FiveM run (<code>n=1</code>). Expect variance across hardware and games.</li>
+        <li><strong>Unsigned executable:</strong> Windows SmartScreen may warn you before running. Always verify the SHA-256 checksum.</li>
+        <li><strong>Live OAuth untested:</strong> Google / YouTube PKCE loopback has not yet been tested end-to-end against a live Google Cloud Client ID.</li>
+      </ul>
+      <label class="gate-check">
+        <input type="checkbox" id="gate-ack">
+        <span>I understand this is experimental pre-alpha software and I am testing it at my own risk.</span>
+      </label>
+      <div class="gate-actions">
+        <button type="button" class="btn btn-sm btn-ghost" id="gate-cancel">Cancel</button>
+        <a href="downloads/FluxSetup-1.0.0.exe" download="FluxSetup-1.0.0.exe" class="btn btn-sm btn-primary disabled" id="gate-proceed" aria-disabled="true">Download FluxSetup-1.0.0.exe</a>
+      </div>
+    </div>
+  </div>
 
   <script src="app.js"></script>
 </body>

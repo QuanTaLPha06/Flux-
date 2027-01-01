@@ -1118,7 +1118,7 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
                         draw_text(
                             mem_dc,
                             RECT { left: card_r.left + s(14, dpi), top: card_r.bottom - s(26, dpi), right: card_r.right - s(14, dpi), bottom: card_r.bottom - s(6, dpi) },
-                            "Note: Video only (H.264 RTMP) — AAC audio muxing on roadmap",
+                            "Audio: 48 kHz stereo AAC-LC (live RTMP ingest test pending)",
                             0x007A808A,
                             DT_LEFT,
                         );

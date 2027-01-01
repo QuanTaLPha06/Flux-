@@ -1,8 +1,11 @@
 use crate::amf0;
-use crate::flv::{build_avc_sequence_header, build_flv_video_tag};
+use crate::flv::{
+    build_aac_sequence_header, build_avc_sequence_header, build_flv_audio_tag, build_flv_video_tag,
+};
+use crate::RtmpMediaPacket;
 use anyhow::{bail, Context, Result};
 use crossbeam_channel::Receiver;
-use flux_protocol::{EncodedPacket, StreamTargetConfig, StreamTargetHealth};
+use flux_protocol::{StreamTargetConfig, StreamTargetHealth};
 use rustls::pki_types::ServerName;
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use std::io::{Read, Write};
@@ -167,8 +170,9 @@ fn send_rtmp_publish_sequence(
 pub fn run_rtmp_target_loop(
     idx: usize,
     target: StreamTargetConfig,
-    rx: Receiver<EncodedPacket>,
+    rx: Receiver<RtmpMediaPacket>,
     sps_pps: Arc<Mutex<Option<(Vec<u8>, Vec<u8>)>>>,
+    audio_cfg: Arc<Mutex<Option<Vec<u8>>>>,
     active: Arc<AtomicBool>,
     health: Arc<Mutex<Vec<StreamTargetHealth>>>,
 ) {
@@ -219,12 +223,13 @@ pub fn run_rtmp_target_loop(
         set_health(&health, idx, true, 0, None);
 
         let mut seq_hdr_sent = false;
+        let mut audio_hdr_sent = false;
         let mut bytes_window: u64 = 0;
         let mut window_start = Instant::now();
 
         while active.load(Ordering::Relaxed) {
             match rx.recv_timeout(Duration::from_millis(250)) {
-                Ok(pkt) => {
+                Ok(RtmpMediaPacket::Video(pkt)) => {
                     if !seq_hdr_sent {
                         if let Ok(guard) = sps_pps.lock() {
                             if let Some((ref sps, ref pps)) = *guard {
@@ -243,7 +248,7 @@ pub fn run_rtmp_target_loop(
                                 }
                                 seq_hdr_sent = true;
                             } else {
-                                continue; // Wait until first SPS/PPS arrives
+                                continue;
                             }
                         }
                     }
@@ -269,6 +274,47 @@ pub fn run_rtmp_target_loop(
                         bytes_window = 0;
                         window_start = Instant::now();
                     }
+                }
+                Ok(RtmpMediaPacket::Audio(apkt)) => {
+                    if !seq_hdr_sent {
+                        continue; // Send video AVC header first for strict RTMP ingest compatibility
+                    }
+                    if !audio_hdr_sent {
+                        if let Ok(guard) = audio_cfg.lock() {
+                            if let Some(ref asc) = *guard {
+                                let hdr_tag = build_aac_sequence_header(asc);
+                                if let Err(e) = write_rtmp_message(
+                                    &mut transport,
+                                    4,
+                                    8,
+                                    1,
+                                    0,
+                                    &hdr_tag,
+                                    chunk_size,
+                                ) {
+                                    set_health(&health, idx, false, 0, Some(e.to_string()));
+                                    break;
+                                }
+                                audio_hdr_sent = true;
+                            } else {
+                                continue;
+                            }
+                        }
+                    }
+                    let tag = build_flv_audio_tag(&apkt);
+                    if let Err(e) = write_rtmp_message(
+                        &mut transport,
+                        4,
+                        8,
+                        1,
+                        apkt.pts_ms as u32,
+                        &tag,
+                        chunk_size,
+                    ) {
+                        set_health(&health, idx, false, 0, Some(format!("Send audio: {e}")));
+                        break;
+                    }
+                    bytes_window += tag.len() as u64;
                 }
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
                 Err(crossbeam_channel::RecvTimeoutError::Disconnected) => return,

@@ -193,23 +193,59 @@ fn wait_for_oauth_code(listener: &TcpListener, expected_state: &str, timeout: Du
     }
 }
 
+fn escape_curl_cfg(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "")
+        .replace('\n', "")
+}
+
+/// Passes form body (authorization code, verifier, client_secret) exclusively via `stdin`
+/// using `curl.exe --config -` so secrets NEVER appear in process command-line arguments.
 fn curl_post_form(url: &str, form_body: &str) -> Result<String> {
-    let out = Command::new("curl.exe")
-        .args(["-sS", "-X", "POST", "-H", "Content-Type: application/x-www-form-urlencoded", "-d", form_body, url])
-        .output()
-        .context("Failed to execute Windows curl.exe")?;
+    use std::process::Stdio;
+    let cfg = format!(
+        "silent\nshow-error\nrequest = \"POST\"\nheader = \"Content-Type: application/x-www-form-urlencoded\"\ndata = \"{}\"\nurl = \"{}\"\n",
+        escape_curl_cfg(form_body),
+        escape_curl_cfg(url),
+    );
+    let mut child = Command::new("curl.exe")
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn Windows curl.exe")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(cfg.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         bail!("curl POST failed: {}", String::from_utf8_lossy(&out.stderr));
     }
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Passes `Authorization: Bearer <token>` exclusively via `stdin` using `curl.exe --config -`
+/// so OAuth access tokens NEVER appear in process command-line arguments.
 fn curl_get_bearer(url: &str, bearer: &str) -> Result<String> {
-    let auth_hdr = format!("Authorization: Bearer {bearer}");
-    let out = Command::new("curl.exe")
-        .args(["-sS", "-H", &auth_hdr, url])
-        .output()
-        .context("Failed to execute Windows curl.exe")?;
+    use std::process::Stdio;
+    let cfg = format!(
+        "silent\nshow-error\nheader = \"Authorization: Bearer {}\"\nurl = \"{}\"\n",
+        escape_curl_cfg(bearer),
+        escape_curl_cfg(url),
+    );
+    let mut child = Command::new("curl.exe")
+        .args(["--config", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("Failed to spawn Windows curl.exe")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(cfg.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
     if !out.status.success() {
         bail!("curl GET failed: {}", String::from_utf8_lossy(&out.stderr));
     }

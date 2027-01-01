@@ -10,7 +10,8 @@ use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::boxes::{build_init_segment, build_media_fragment, FragmentSample};
+use crate::boxes::{build_init_segment, build_media_fragment, AudioTrackConfig, FragmentSample};
+use flux_protocol::EncodedAudioPacket;
 
 /// Snapshot passed to a background thread so `save_replay_clip` disk I/O never stalls capture.
 pub struct ReplaySnapshot {
@@ -75,8 +76,12 @@ pub struct NativeFmp4Ring {
     deferred_deletes: Vec<PathBuf>,
     pending_samples: Vec<FragmentSample>,
     pending_mdat: Vec<u8>,
+    pending_audio_samples: Vec<FragmentSample>,
+    pending_audio_mdat: Vec<u8>,
     scratch_avcc: Vec<u8>,
     base_decode_time: u64,
+    audio_base_decode_time: u64,
+    audio_config: Option<AudioTrackConfig>,
     prev_pkt_pts_ms: Option<u64>,
 }
 
@@ -117,10 +122,22 @@ impl NativeFmp4Ring {
             deferred_deletes: Vec::new(),
             pending_samples: Vec::with_capacity(128),
             pending_mdat: Vec::with_capacity(4 * 1024 * 1024),
+            pending_audio_samples: Vec::with_capacity(128),
+            pending_audio_mdat: Vec::with_capacity(128 * 1024),
             scratch_avcc: Vec::with_capacity(256 * 1024),
             base_decode_time: 0,
+            audio_base_decode_time: 0,
+            audio_config: None,
             prev_pkt_pts_ms: None,
         })
+    }
+
+    pub fn set_audio_config(&mut self, sample_rate: u32, channels: u16, audio_specific_config: Vec<u8>) {
+        self.audio_config = Some(AudioTrackConfig {
+            sample_rate,
+            channels,
+            audio_specific_config,
+        });
     }
 
     pub fn set_sps_pps(&mut self, sps: &[u8], pps: &[u8]) {
@@ -131,8 +148,21 @@ impl NativeFmp4Ring {
                 self.timescale,
                 sps,
                 pps,
+                self.audio_config.as_ref(),
             ));
         }
+    }
+
+    pub fn push_audio_packet(&mut self, pkt: &EncodedAudioPacket) {
+        if self.audio_config.is_none() || pkt.data.is_empty() {
+            return;
+        }
+        self.pending_audio_mdat.extend_from_slice(&pkt.data);
+        self.pending_audio_samples.push(FragmentSample {
+            duration: pkt.duration_samples.max(1),
+            size: pkt.data.len() as u32,
+            is_sync: true,
+        });
     }
 
     pub fn set_replay_duration_secs(&mut self, secs: u32, gop_secs: u32) {
@@ -220,10 +250,15 @@ impl NativeFmp4Ring {
             self.base_decode_time,
             &self.pending_samples,
             &self.pending_mdat,
+            self.audio_base_decode_time,
+            &self.pending_audio_samples,
+            &self.pending_audio_mdat,
         );
 
         let total_dur: u64 = self.pending_samples.iter().map(|s| s.duration as u64).sum();
         self.base_decode_time += total_dur;
+        let total_audio_dur: u64 = self.pending_audio_samples.iter().map(|s| s.duration as u64).sum();
+        self.audio_base_decode_time += total_audio_dur;
 
         if write_to_ring {
             let path = self.ring_dir.join(format!("frag_{:08}.m4s", self.seq_number));
@@ -242,6 +277,8 @@ impl NativeFmp4Ring {
 
         self.pending_samples.clear();
         self.pending_mdat.clear();
+        self.pending_audio_samples.clear();
+        self.pending_audio_mdat.clear();
         Ok(Some(frag_bytes))
     }
 
@@ -252,7 +289,10 @@ impl NativeFmp4Ring {
         self.init_segment = None;
         self.pending_samples.clear();
         self.pending_mdat.clear();
+        self.pending_audio_samples.clear();
+        self.pending_audio_mdat.clear();
         self.base_decode_time = 0;
+        self.audio_base_decode_time = 0;
         self.seq_number = 0;
         self.prev_pkt_pts_ms = None;
         while let Some(old) = self.fragments.pop_front() {

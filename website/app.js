@@ -91,4 +91,41 @@
       } catch {}
     });
   }
+  // Pre-Alpha download gate modal
+  const gate = document.getElementById("gate-modal");
+  const gateAck = document.getElementById("gate-ack");
+  const gateProceed = document.getElementById("gate-proceed");
+  const gateCancel = document.getElementById("gate-cancel");
+
+  const closeGate = () => {
+    if (!gate) return;
+    gate.hidden = true;
+    if (gateAck) gateAck.checked = false;
+    if (gateProceed) {
+      gateProceed.classList.add("disabled");
+      gateProceed.setAttribute("aria-disabled", "true");
+    }
+  };
+
+  document.querySelectorAll(".js-gated-dl").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (gate) gate.hidden = false;
+    });
+  });
+
+  if (gateAck && gateProceed) {
+    gateAck.addEventListener("change", () => {
+      const ok = gateAck.checked;
+      gateProceed.classList.toggle("disabled", !ok);
+      gateProceed.setAttribute("aria-disabled", ok ? "false" : "true");
+    });
+  }
+  if (gateProceed) {
+    gateProceed.addEventListener("click", (e) => {
+      if (gateAck && !gateAck.checked) e.preventDefault();
+    });
+  }
+  if (gateCancel) gateCancel.addEventListener("click", closeGate);
+  if (gate) gate.addEventListener("click", (e) => { if (e.target === gate) closeGate(); });
+  document.addEventListener("keydown", (e) => { if (e.key === "Escape") closeGate(); });
 })();
