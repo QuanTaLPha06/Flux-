@@ -6,6 +6,12 @@ pub struct FragmentSample {
     pub is_sync: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct FragmentIndexEntry {
+    pub time: u64,
+    pub moof_offset: u64,
+}
+
 #[derive(Clone)]
 pub struct AudioTrackConfig {
     pub sample_rate: u32,
@@ -234,6 +240,9 @@ pub fn build_init_segment(
     let trak_video = mp4_box(b"trak", &trak_body);
 
     let mut mvex_body = Vec::new();
+    // Movie Extends Header (mehd v1, 64-bit fragment_duration in mvhd timescale).
+    // Initialized to 0 while recording (crash-safe) and patched in-place on finalize.
+    mvex_body.extend_from_slice(&full_box(b"mehd", 1, 0, &0u64.to_be_bytes()));
     let mut trex1_body = Vec::new();
     trex1_body.extend_from_slice(&1u32.to_be_bytes());
     trex1_body.extend_from_slice(&1u32.to_be_bytes());
@@ -332,6 +341,178 @@ pub fn build_media_fragment(
     out
 }
 
+/// Builds an ISO/IEC 14496-12 `mfra` (Movie Fragment Random Access) box containing a
+/// `tfra` v1 seek table for `track_id` and trailing `mfro`. Appending this box at the end
+/// of a finished fMP4 enables instant +/-10s/+30s seeking in Windows Media Player, VLC,
+/// browsers, and editors without rewriting the media data.
+pub fn build_mfra_box(track_id: u32, entries: &[FragmentIndexEntry]) -> Vec<u8> {
+    let mut tfra_body = Vec::with_capacity(12 + entries.len() * 19);
+    tfra_body.extend_from_slice(&track_id.to_be_bytes());
+    tfra_body.extend_from_slice(&0u32.to_be_bytes()); // length_size_of_{traf,trun,sample}_num = 0 (1 byte each)
+    tfra_body.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+    for e in entries {
+        tfra_body.extend_from_slice(&e.time.to_be_bytes());
+        tfra_body.extend_from_slice(&e.moof_offset.to_be_bytes());
+        tfra_body.push(1); // traf_number (1-based)
+        tfra_body.push(1); // trun_number (1-based)
+        tfra_body.push(1); // sample_number (1-based; first sample in GOP is IDR keyframe)
+    }
+    let tfra = full_box(b"tfra", 1, 0, &tfra_body);
+    let mfra_size = (8 + tfra.len() + 16) as u32;
+    let mfro = full_box(b"mfro", 0, 0, &mfra_size.to_be_bytes());
+    let mut mfra_body = Vec::with_capacity(tfra.len() + mfro.len());
+    mfra_body.extend_from_slice(&tfra);
+    mfra_body.extend_from_slice(&mfro);
+    mp4_box(b"mfra", &mfra_body)
+}
+
+/// Reads the Track 1 (`tfdt`) or Track 2 (`tfdt`) base decode time directly from a `moof+mdat` fragment.
+pub fn read_fragment_decode_time(frag: &[u8], target_track_id: u32) -> Option<u64> {
+    if frag.len() < 16 || &frag[4..8] != b"moof" {
+        return None;
+    }
+    let moof_size = u32::from_be_bytes(frag[0..4].try_into().ok()?) as usize;
+    let moof = frag.get(8..moof_size.min(frag.len()))?;
+    let mut pos = 0usize;
+    while pos + 8 <= moof.len() {
+        let bsz = u32::from_be_bytes(moof[pos..pos + 4].try_into().ok()?) as usize;
+        if bsz < 8 || pos + bsz > moof.len() {
+            break;
+        }
+        if &moof[pos + 4..pos + 8] == b"traf" {
+            let traf = &moof[pos + 8..pos + bsz];
+            let mut tp = 0usize;
+            let mut is_target = false;
+            let mut dt: Option<u64> = None;
+            while tp + 8 <= traf.len() {
+                let tsz = u32::from_be_bytes(traf[tp..tp + 4].try_into().ok()?) as usize;
+                if tsz < 8 || tp + tsz > traf.len() {
+                    break;
+                }
+                let tag = &traf[tp + 4..tp + 8];
+                if tag == b"tfhd" && tsz >= 16 {
+                    let tid = u32::from_be_bytes(traf[tp + 12..tp + 16].try_into().ok()?);
+                    is_target = tid == target_track_id;
+                } else if tag == b"tfdt" && tsz >= 16 {
+                    let ver = traf[tp + 8];
+                    if ver == 1 && tsz >= 20 {
+                        dt = Some(u64::from_be_bytes(traf[tp + 12..tp + 20].try_into().ok()?));
+                    } else {
+                        dt = Some(u32::from_be_bytes(traf[tp + 12..tp + 16].try_into().ok()?) as u64);
+                    }
+                }
+                tp += tsz;
+            }
+            if is_target {
+                return dt;
+            }
+        }
+        pos += bsz;
+    }
+    None
+}
+
+pub fn read_fragment_video_decode_time(frag: &[u8]) -> Option<u64> {
+    read_fragment_decode_time(frag, 1)
+}
+
+/// Subtracts `base_offset` from the `tfdt` (v1 64-bit) box of `target_track_id` in-place
+/// so mid-session recordings and replay clips always start cleanly at `00:00`.
+pub fn rebase_fragment_decode_time(frag: &mut [u8], target_track_id: u32, base_offset: u64) {
+    if base_offset == 0 || frag.len() < 16 || &frag[4..8] != b"moof" {
+        return;
+    }
+    let moof_size = u32::from_be_bytes([frag[0], frag[1], frag[2], frag[3]]) as usize;
+    let end = moof_size.min(frag.len());
+    let mut pos = 8usize;
+    while pos + 8 <= end {
+        let bsz = u32::from_be_bytes([frag[pos], frag[pos + 1], frag[pos + 2], frag[pos + 3]]) as usize;
+        if bsz < 8 || pos + bsz > end {
+            break;
+        }
+        if &frag[pos + 4..pos + 8] == b"traf" {
+            let traf_end = pos + bsz;
+            let mut tp = pos + 8;
+            let mut is_target = false;
+            let mut tfdt_pos: Option<usize> = None;
+            while tp + 8 <= traf_end {
+                let tsz = u32::from_be_bytes([frag[tp], frag[tp + 1], frag[tp + 2], frag[tp + 3]]) as usize;
+                if tsz < 8 || tp + tsz > traf_end {
+                    break;
+                }
+                let tag = &frag[tp + 4..tp + 8];
+                if tag == b"tfhd" && tsz >= 16 {
+                    let tid = u32::from_be_bytes([frag[tp + 12], frag[tp + 13], frag[tp + 14], frag[tp + 15]]);
+                    is_target = tid == target_track_id;
+                } else if tag == b"tfdt" && tsz >= 20 && frag[tp + 8] == 1 {
+                    tfdt_pos = Some(tp + 12);
+                }
+                tp += tsz;
+            }
+            if is_target {
+                if let Some(dp) = tfdt_pos {
+                    let cur = u64::from_be_bytes(frag[dp..dp + 8].try_into().unwrap());
+                    frag[dp..dp + 8].copy_from_slice(&cur.saturating_sub(base_offset).to_be_bytes());
+                }
+                return;
+            }
+        }
+        pos += bsz;
+    }
+}
+
+/// Patches `mvhd`, `tkhd`, `mdhd`, and `mehd` durations in-place inside an `init_segment`
+/// buffer (same byte size — zero rewrite of media fragments required).
+pub fn patch_init_segment_durations(
+    init: &mut [u8],
+    video_duration_ms: u64,
+    audio_duration_samples: u64,
+) {
+    let total_ms_u32 = video_duration_ms.min(u32::MAX as u64) as u32;
+    let audio_dur_u32 = audio_duration_samples.min(u32::MAX as u64) as u32;
+
+    fn walk_boxes(buf: &mut [u8], cur_track_id: &mut u32, v_ms: u64, v_u32: u32, a_u32: u32) {
+        let mut pos = 0usize;
+        while pos + 8 <= buf.len() {
+            let sz = u32::from_be_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            if sz < 8 || pos + sz > buf.len() {
+                break;
+            }
+            let tag = [buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]];
+            match &tag {
+                b"moov" | b"trak" | b"mdia" | b"mvex" => {
+                    if &tag == b"trak" {
+                        let mut track_id = *cur_track_id;
+                        walk_boxes(&mut buf[pos + 8..pos + sz], &mut track_id, v_ms, v_u32, a_u32);
+                    } else {
+                        walk_boxes(&mut buf[pos + 8..pos + sz], cur_track_id, v_ms, v_u32, a_u32);
+                    }
+                }
+                b"mvhd" if sz >= 28 && buf[pos + 8] == 0 => {
+                    buf[pos + 24..pos + 28].copy_from_slice(&v_u32.to_be_bytes());
+                }
+                b"tkhd" if sz >= 32 && buf[pos + 8] == 0 => {
+                    let tid = u32::from_be_bytes([buf[pos + 20], buf[pos + 21], buf[pos + 22], buf[pos + 23]]);
+                    *cur_track_id = tid;
+                    buf[pos + 28..pos + 32].copy_from_slice(&v_u32.to_be_bytes());
+                }
+                b"mdhd" if sz >= 28 && buf[pos + 8] == 0 => {
+                    let d = if *cur_track_id == 2 { a_u32 } else { v_u32 };
+                    buf[pos + 24..pos + 28].copy_from_slice(&d.to_be_bytes());
+                }
+                b"mehd" if sz >= 20 && buf[pos + 8] == 1 => {
+                    buf[pos + 12..pos + 20].copy_from_slice(&v_ms.to_be_bytes());
+                }
+                _ => {}
+            }
+            pos += sz;
+        }
+    }
+
+    let mut tid = 0u32;
+    walk_boxes(init, &mut tid, video_duration_ms, total_ms_u32, audio_dur_u32);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -374,5 +555,36 @@ mod tests {
         let trun2 = trun1 + 1 + frag[trun1 + 1..].windows(4).position(|w| w == b"trun").unwrap();
         let off2 = i32::from_be_bytes(frag[trun2 + 12..trun2 + 16].try_into().unwrap()) as usize;
         assert_eq!(off2, mdat_payload_start + 100);
+    }
+
+    #[test]
+    fn duration_patch_and_mfra_index_roundtrip() {
+        let sps = [0x67, 0x42, 0xC0, 0x28];
+        let pps = [0x68, 0xCE, 0x3C, 0x80];
+        let acfg = AudioTrackConfig {
+            sample_rate: 48_000,
+            channels: 2,
+            audio_specific_config: vec![0x11, 0x90],
+        };
+        let mut init = build_init_segment(1920, 1080, 1000, &sps, &pps, Some(&acfg));
+        assert!(init.windows(4).any(|w| w == b"mehd"));
+        patch_init_segment_durations(&mut init, 65_432, 3_140_736);
+        assert!(init.windows(4).any(|w| w == 65_432u32.to_be_bytes()));
+        assert!(init.windows(8).any(|w| w == 65_432u64.to_be_bytes()));
+        assert!(init.windows(4).any(|w| w == 3_140_736u32.to_be_bytes()));
+
+        let vs = [FragmentSample { duration: 16, size: 64, is_sync: true }];
+        let vp = vec![0xAAu8; 64];
+        let mut frag = build_media_fragment(1, 4200, &vs, &vp, 201600, &[], &[]);
+        assert_eq!(read_fragment_video_decode_time(&frag), Some(4200));
+        rebase_fragment_decode_time(&mut frag, 1, 4200);
+        assert_eq!(read_fragment_video_decode_time(&frag), Some(0));
+
+        let mfra = build_mfra_box(1, &[FragmentIndexEntry { time: 4200, moof_offset: init.len() as u64 }]);
+        assert_eq!(&mfra[4..8], b"mfra");
+        let mfra_len = u32::from_be_bytes(mfra[0..4].try_into().unwrap()) as usize;
+        assert_eq!(mfra_len, mfra.len());
+        let mfro_sz = u32::from_be_bytes(mfra[mfra.len() - 4..].try_into().unwrap()) as usize;
+        assert_eq!(mfro_sz, mfra.len());
     }
 }

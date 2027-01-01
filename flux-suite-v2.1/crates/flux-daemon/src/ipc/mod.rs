@@ -57,8 +57,8 @@ impl IpcServer {
                     PIPE_ACCESS_DUPLEX,
                     PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT,
                     4,
-                    8192,
-                    8192,
+                    65536,
+                    65536,
                     0,
                     None,
                 );
@@ -84,7 +84,7 @@ impl IpcServer {
                         let _ = CloseHandle(handle);
                         break;
                     }
-                    let mut buf = [0u8; 8192];
+                    let mut buf = vec![0u8; 65536];
                     let mut bytes_read = 0u32;
                     if ReadFile(handle, Some(&mut buf), Some(&mut bytes_read), None).is_ok()
                         && bytes_read > 0
@@ -158,6 +158,14 @@ impl IpcServer {
                 }
             }
             Ok(IpcRequest::SetCaptureOutput { output_index }) => {
+                // Validate output_index against real DXGI displays so a 1-monitor user cannot
+                // accidentally brick flux_config.json by selecting Display 1.
+                let disp_count = crate::sources::display_count().max(1);
+                if output_index >= disp_count {
+                    return IpcResponse::Error {
+                        message: format!("Display {output_index} not found ({disp_count} display{} connected)", if disp_count == 1 { "" } else { "s" }),
+                    };
+                }
                 if let Ok(mut c) = self.config.lock() {
                     c.output_index = output_index;
                     let idx = c.active_scene_index;

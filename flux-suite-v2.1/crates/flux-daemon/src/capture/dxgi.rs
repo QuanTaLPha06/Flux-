@@ -11,19 +11,19 @@ use windows::Win32::Graphics::Direct3D11::{
     ID3D11VideoContext, ID3D11VideoDevice, ID3D11VideoProcessor, ID3D11VideoProcessorEnumerator,
     ID3D11VideoProcessorInputView, ID3D11VideoProcessorOutputView, D3D11_BIND_RENDER_TARGET,
     D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEX2D_VPIV,
-    D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
-    D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
+    D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_FLAG_DO_NOT_WAIT, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEX2D_VPIV, D3D11_TEX2D_VPOV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_USAGE_STAGING, D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, D3D11_VIDEO_PROCESSOR_CONTENT_DESC,
     D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC_0,
     D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC, D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0,
-    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+    D3D11_VIDEO_PROCESSOR_STREAM, D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
     D3D11_VPIV_DIMENSION_TEXTURE2D, D3D11_VPOV_DIMENSION_TEXTURE2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_RATIONAL, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    CreateDXGIFactory1, IDXGIDevice, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 
@@ -58,13 +58,16 @@ pub struct DxgiCapturer {
     preview_vp: Option<ID3D11VideoProcessor>,
     preview_tex: Option<ID3D11Texture2D>,
     preview_out_view: Option<ID3D11VideoProcessorOutputView>,
-    preview_staging: Option<ID3D11Texture2D>,
+    preview_staging: Option<[ID3D11Texture2D; 2]>,
+    preview_stg_idx: usize,
+    preview_stg_primed: bool,
     preview_w: u32,
     preview_h: u32,
     nv12_slots: Vec<Nv12Slot>,
     next_slot: usize,
     ring_full_skips: u64,
     duplication: Option<IDXGIOutputDuplication>,
+    frame_held: bool,
     bgra_upload_tex: Option<ID3D11Texture2D>,
     bgra_staging_tex: Option<ID3D11Texture2D>,
     width: u32,
@@ -104,6 +107,10 @@ impl DxgiCapturer {
             let context = context.context("Null D3D11DeviceContext")?;
             let multithread: ID3D11Multithread = device.cast()?;
             let _ = multithread.SetMultithreadProtected(true);
+            // Yield WDDM GPU scheduling priority to the foreground 3D game while keeping NVENC fed.
+            if let Ok(dxgi_dev) = device.cast::<IDXGIDevice>() {
+                let _ = dxgi_dev.SetGPUThreadPriority(-4);
+            }
 
             let video_device: ID3D11VideoDevice = device.cast()?;
             let video_context: ID3D11VideoContext = context.cast()?;
@@ -116,7 +123,7 @@ impl DxgiCapturer {
                 OutputFrameRate: DXGI_RATIONAL { Numerator: 60, Denominator: 1 },
                 OutputWidth: width,
                 OutputHeight: height,
-                Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+                Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
             };
 
             let vp_enum = video_device.CreateVideoProcessorEnumerator(&vp_desc)?;
@@ -199,12 +206,15 @@ impl DxgiCapturer {
                 preview_tex,
                 preview_out_view,
                 preview_staging,
+                preview_stg_idx: 0,
+                preview_stg_primed: false,
                 preview_w,
                 preview_h,
                 nv12_slots,
                 next_slot: 0,
                 ring_full_skips: 0,
                 duplication: Some(duplication),
+                frame_held: false,
                 bgra_upload_tex: None,
                 bgra_staging_tex: None,
                 width,
@@ -254,6 +264,7 @@ impl DxgiCapturer {
             }
             // Release old duplication handle BEFORE calling DuplicateOutput so DXGI
             // does not hand back a handle attached to an invalidated transition state.
+            self.frame_held = false;
             self.duplication = None;
             let output1: IDXGIOutput1 = output.cast()?;
             let new_dup = output1.DuplicateOutput(&self.device)?;
@@ -344,14 +355,14 @@ impl DxgiCapturer {
                     std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
                     blt_res?;
 
-                    // Optional GPU-downscaled preview copy (only when Studio UI is open & preview ON)
+                    // Optional GPU-downscaled preview copy (double-buffered, DO_NOT_WAIT — zero GPU stall!)
                     if let Some(writer) = preview_writer {
                         if let (
                             Some(ref p_enum),
                             Some(ref p_vp),
                             Some(ref p_tex),
                             Some(ref p_out),
-                            Some(ref p_stg),
+                            Some(ref p_stgs),
                         ) = (
                             &self.preview_vp_enum,
                             &self.preview_vp,
@@ -383,27 +394,44 @@ impl DxgiCapturer {
                                 );
                                 std::mem::ManuallyDrop::drop(&mut p_streams[0].pInputSurface);
                                 if p_res.is_ok() {
-                                    self._context.CopyResource(p_stg, p_tex);
-                                    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                                    if self
-                                        ._context
-                                        .Map(p_stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                        .is_ok()
-                                    {
-                                        writer.write_bgra(
-                                            mapped.pData as *const u8,
-                                            mapped.RowPitch as usize,
-                                            self.preview_w,
-                                            self.preview_h,
-                                            self.width,
-                                            self.height,
-                                        );
-                                        self._context.Unmap(p_stg, 0);
+                                    let write_idx = self.preview_stg_idx;
+                                    let read_idx = 1 - write_idx;
+                                    self._context.CopyResource(&p_stgs[write_idx], p_tex);
+                                    if self.preview_stg_primed {
+                                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                        if self
+                                            ._context
+                                            .Map(
+                                                &p_stgs[read_idx],
+                                                0,
+                                                D3D11_MAP_READ,
+                                                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                                                Some(&mut mapped),
+                                            )
+                                            .is_ok()
+                                        {
+                                            writer.write_bgra(
+                                                mapped.pData as *const u8,
+                                                mapped.RowPitch as usize,
+                                                self.preview_w,
+                                                self.preview_h,
+                                                self.width,
+                                                self.height,
+                                            );
+                                            self._context.Unmap(&p_stgs[read_idx], 0);
+                                        }
                                     }
+                                    self.preview_stg_primed = true;
+                                    self.preview_stg_idx = read_idx;
                                 }
                             }
                         }
                     }
+
+                    // Release DWM's duplication frame IMMEDIATELY after VideoProcessorBlt!
+                    // NVENC reads from our own NV12 ring texture, never from DXGI's surface.
+                    let _ = dup.ReleaseFrame();
+                    self.frame_held = false;
 
                     Ok(Some(Nv12Frame {
                         texture: slot.texture.clone(),
@@ -463,28 +491,31 @@ impl DxgiCapturer {
                 )
                 .context("WGC CreateVideoProcessorInputView failed")?;
 
-            // Aspect-preserving letterbox rects on main encoder output
-            let scale = (self.width as f64 / valid_w as f64).min(self.height as f64 / valid_h as f64);
-            let fit_w = ((valid_w as f64 * scale).round() as i32).clamp(1, self.width as i32);
-            let fit_h = ((valid_h as f64 * scale).round() as i32).clamp(1, self.height as i32);
-            let dx = (self.width as i32 - fit_w) / 2;
-            let dy = (self.height as i32 - fit_h) / 2;
+            // Only apply aspect-preserving letterbox rects when source size differs from canvas.
+            let need_rects = valid_w != self.width || valid_h != self.height;
             let src_rect = windows::Win32::Foundation::RECT {
                 left: 0,
                 top: 0,
                 right: valid_w as i32,
                 bottom: valid_h as i32,
             };
-            let dst_rect = windows::Win32::Foundation::RECT {
-                left: dx,
-                top: dy,
-                right: dx + fit_w,
-                bottom: dy + fit_h,
-            };
-            self.video_context
-                .VideoProcessorSetStreamSourceRect(&self.video_processor, 0, true, Some(&src_rect));
-            self.video_context
-                .VideoProcessorSetStreamDestRect(&self.video_processor, 0, true, Some(&dst_rect));
+            if need_rects {
+                let scale = (self.width as f64 / valid_w as f64).min(self.height as f64 / valid_h as f64);
+                let fit_w = ((valid_w as f64 * scale).round() as i32).clamp(1, self.width as i32);
+                let fit_h = ((valid_h as f64 * scale).round() as i32).clamp(1, self.height as i32);
+                let dx = (self.width as i32 - fit_w) / 2;
+                let dy = (self.height as i32 - fit_h) / 2;
+                let dst_rect = windows::Win32::Foundation::RECT {
+                    left: dx,
+                    top: dy,
+                    right: dx + fit_w,
+                    bottom: dy + fit_h,
+                };
+                self.video_context
+                    .VideoProcessorSetStreamSourceRect(&self.video_processor, 0, true, Some(&src_rect));
+                self.video_context
+                    .VideoProcessorSetStreamDestRect(&self.video_processor, 0, true, Some(&dst_rect));
+            }
 
             let mut streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                 Enable: true.into(),
@@ -497,11 +528,13 @@ impl DxgiCapturer {
                 .VideoProcessorBlt(&self.video_processor, &slot.output_view, 0, &streams)
                 .context("WGC VideoProcessorBlt failed");
             std::mem::ManuallyDrop::drop(&mut streams[0].pInputSurface);
-            // Reset rects so DXGI Display Capture keeps using full canvas seamlessly
-            self.video_context
-                .VideoProcessorSetStreamSourceRect(&self.video_processor, 0, false, None);
-            self.video_context
-                .VideoProcessorSetStreamDestRect(&self.video_processor, 0, false, None);
+            if need_rects {
+                // Reset rects so DXGI Display Capture keeps using full canvas seamlessly
+                self.video_context
+                    .VideoProcessorSetStreamSourceRect(&self.video_processor, 0, false, None);
+                self.video_context
+                    .VideoProcessorSetStreamDestRect(&self.video_processor, 0, false, None);
+            }
             blt_res?;
 
             if let Some(writer) = preview_writer {
@@ -510,7 +543,7 @@ impl DxgiCapturer {
                     Some(ref p_vp),
                     Some(ref p_tex),
                     Some(ref p_out),
-                    Some(ref p_stg),
+                    Some(ref p_stgs),
                 ) = (
                     &self.preview_vp_enum,
                     &self.preview_vp,
@@ -529,24 +562,26 @@ impl DxgiCapturer {
                         )
                         .is_ok()
                     {
-                        let p_scale = (self.preview_w as f64 / valid_w as f64)
-                            .min(self.preview_h as f64 / valid_h as f64);
-                        let pfw = ((valid_w as f64 * p_scale).round() as i32)
-                            .clamp(1, self.preview_w as i32);
-                        let pfh = ((valid_h as f64 * p_scale).round() as i32)
-                            .clamp(1, self.preview_h as i32);
-                        let pdx = (self.preview_w as i32 - pfw) / 2;
-                        let pdy = (self.preview_h as i32 - pfh) / 2;
-                        let pdst = windows::Win32::Foundation::RECT {
-                            left: pdx,
-                            top: pdy,
-                            right: pdx + pfw,
-                            bottom: pdy + pfh,
-                        };
-                        self.video_context
-                            .VideoProcessorSetStreamSourceRect(p_vp, 0, true, Some(&src_rect));
-                        self.video_context
-                            .VideoProcessorSetStreamDestRect(p_vp, 0, true, Some(&pdst));
+                        if need_rects {
+                            let p_scale = (self.preview_w as f64 / valid_w as f64)
+                                .min(self.preview_h as f64 / valid_h as f64);
+                            let pfw = ((valid_w as f64 * p_scale).round() as i32)
+                                .clamp(1, self.preview_w as i32);
+                            let pfh = ((valid_h as f64 * p_scale).round() as i32)
+                                .clamp(1, self.preview_h as i32);
+                            let pdx = (self.preview_w as i32 - pfw) / 2;
+                            let pdy = (self.preview_h as i32 - pfh) / 2;
+                            let pdst = windows::Win32::Foundation::RECT {
+                                left: pdx,
+                                top: pdy,
+                                right: pdx + pfw,
+                                bottom: pdy + pfh,
+                            };
+                            self.video_context
+                                .VideoProcessorSetStreamSourceRect(p_vp, 0, true, Some(&src_rect));
+                            self.video_context
+                                .VideoProcessorSetStreamDestRect(p_vp, 0, true, Some(&pdst));
+                        }
                         let mut p_streams = [D3D11_VIDEO_PROCESSOR_STREAM {
                             Enable: true.into(),
                             pInputSurface: std::mem::ManuallyDrop::new(p_in_view),
@@ -556,28 +591,42 @@ impl DxgiCapturer {
                             self.video_context
                                 .VideoProcessorBlt(p_vp, p_out, 0, &p_streams);
                         std::mem::ManuallyDrop::drop(&mut p_streams[0].pInputSurface);
-                        self.video_context
-                            .VideoProcessorSetStreamSourceRect(p_vp, 0, false, None);
-                        self.video_context
-                            .VideoProcessorSetStreamDestRect(p_vp, 0, false, None);
+                        if need_rects {
+                            self.video_context
+                                .VideoProcessorSetStreamSourceRect(p_vp, 0, false, None);
+                            self.video_context
+                                .VideoProcessorSetStreamDestRect(p_vp, 0, false, None);
+                        }
                         if p_res.is_ok() {
-                            self._context.CopyResource(p_stg, p_tex);
-                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                            if self
-                                ._context
-                                .Map(p_stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                .is_ok()
-                            {
-                                writer.write_bgra(
-                                    mapped.pData as *const u8,
-                                    mapped.RowPitch as usize,
-                                    self.preview_w,
-                                    self.preview_h,
-                                    valid_w,
-                                    valid_h,
-                                );
-                                self._context.Unmap(p_stg, 0);
+                            let write_idx = self.preview_stg_idx;
+                            let read_idx = 1 - write_idx;
+                            self._context.CopyResource(&p_stgs[write_idx], p_tex);
+                            if self.preview_stg_primed {
+                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                if self
+                                    ._context
+                                    .Map(
+                                        &p_stgs[read_idx],
+                                        0,
+                                        D3D11_MAP_READ,
+                                        D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                                        Some(&mut mapped),
+                                    )
+                                    .is_ok()
+                                {
+                                    writer.write_bgra(
+                                        mapped.pData as *const u8,
+                                        mapped.RowPitch as usize,
+                                        self.preview_w,
+                                        self.preview_h,
+                                        valid_w,
+                                        valid_h,
+                                    );
+                                    self._context.Unmap(&p_stgs[read_idx], 0);
+                                }
                             }
+                            self.preview_stg_primed = true;
+                            self.preview_stg_idx = read_idx;
                         }
                     }
                 }
@@ -719,7 +768,7 @@ impl DxgiCapturer {
                     Some(ref p_vp),
                     Some(ref p_tex),
                     Some(ref p_out),
-                    Some(ref p_stg),
+                    Some(ref p_stgs),
                 ) = (
                     &self.preview_vp_enum,
                     &self.preview_vp,
@@ -751,23 +800,35 @@ impl DxgiCapturer {
                         );
                         std::mem::ManuallyDrop::drop(&mut p_streams[0].pInputSurface);
                         if p_res.is_ok() {
-                            self._context.CopyResource(p_stg, p_tex);
-                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-                            if self
-                                ._context
-                                .Map(p_stg, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
-                                .is_ok()
-                            {
-                                writer.write_bgra(
-                                    mapped.pData as *const u8,
-                                    mapped.RowPitch as usize,
-                                    self.preview_w,
-                                    self.preview_h,
-                                    self.width,
-                                    self.height,
-                                );
-                                self._context.Unmap(p_stg, 0);
+                            let write_idx = self.preview_stg_idx;
+                            let read_idx = 1 - write_idx;
+                            self._context.CopyResource(&p_stgs[write_idx], p_tex);
+                            if self.preview_stg_primed {
+                                let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                if self
+                                    ._context
+                                    .Map(
+                                        &p_stgs[read_idx],
+                                        0,
+                                        D3D11_MAP_READ,
+                                        D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                                        Some(&mut mapped),
+                                    )
+                                    .is_ok()
+                                {
+                                    writer.write_bgra(
+                                        mapped.pData as *const u8,
+                                        mapped.RowPitch as usize,
+                                        self.preview_w,
+                                        self.preview_h,
+                                        self.width,
+                                        self.height,
+                                    );
+                                    self._context.Unmap(&p_stgs[read_idx], 0);
+                                }
                             }
+                            self.preview_stg_primed = true;
+                            self.preview_stg_idx = read_idx;
                         }
                     }
                 }
@@ -781,10 +842,13 @@ impl DxgiCapturer {
     }
 
     pub fn release_frame(&mut self) {
-        if let Some(ref dup) = self.duplication {
-            unsafe {
-                let _ = dup.ReleaseFrame();
+        if self.frame_held {
+            if let Some(ref dup) = self.duplication {
+                unsafe {
+                    let _ = dup.ReleaseFrame();
+                }
             }
+            self.frame_held = false;
         }
     }
 }
@@ -802,7 +866,7 @@ unsafe fn init_preview_resources(
     Option<ID3D11VideoProcessor>,
     Option<ID3D11Texture2D>,
     Option<ID3D11VideoProcessorOutputView>,
-    Option<ID3D11Texture2D>,
+    Option<[ID3D11Texture2D; 2]>,
 )> {
     let vp_desc = D3D11_VIDEO_PROCESSOR_CONTENT_DESC {
         InputFrameFormat: D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE,
@@ -812,7 +876,7 @@ unsafe fn init_preview_resources(
         OutputFrameRate: DXGI_RATIONAL { Numerator: 20, Denominator: 1 },
         OutputWidth: out_w,
         OutputHeight: out_h,
-        Usage: D3D11_VIDEO_USAGE_PLAYBACK_NORMAL,
+        Usage: D3D11_VIDEO_USAGE_OPTIMAL_SPEED,
     };
     let vp_enum = video_device.CreateVideoProcessorEnumerator(&vp_desc)?;
     let vp = video_device.CreateVideoProcessor(&vp_enum, 0)?;
@@ -855,9 +919,14 @@ unsafe fn init_preview_resources(
         CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
         MiscFlags: 0,
     };
-    let mut stg_tex: Option<ID3D11Texture2D> = None;
-    device.CreateTexture2D(&stg_desc, None, Some(&mut stg_tex))?;
-    let stg_tex = stg_tex.context("Null preview staging texture")?;
+    let mut stg0: Option<ID3D11Texture2D> = None;
+    device.CreateTexture2D(&stg_desc, None, Some(&mut stg0))?;
+    let mut stg1: Option<ID3D11Texture2D> = None;
+    device.CreateTexture2D(&stg_desc, None, Some(&mut stg1))?;
+    let stgs = [
+        stg0.context("Null preview staging texture 0")?,
+        stg1.context("Null preview staging texture 1")?,
+    ];
 
-    Ok((Some(vp_enum), Some(vp), Some(rt_tex), Some(out_view), Some(stg_tex)))
+    Ok((Some(vp_enum), Some(vp), Some(rt_tex), Some(out_view), Some(stgs)))
 }

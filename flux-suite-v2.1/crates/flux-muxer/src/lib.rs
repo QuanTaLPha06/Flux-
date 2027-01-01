@@ -5,13 +5,101 @@ use chrono::Local;
 use flux_protocol::h264::annex_b_to_avcc;
 use flux_protocol::EncodedPacket;
 use std::collections::{HashMap, VecDeque};
-use std::fs::{self, File};
-use std::io::{BufWriter, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::boxes::{build_init_segment, build_media_fragment, AudioTrackConfig, FragmentSample};
+use crate::boxes::{
+    build_init_segment, build_media_fragment, build_mfra_box, patch_init_segment_durations,
+    read_fragment_decode_time, read_fragment_video_decode_time, rebase_fragment_decode_time,
+    AudioTrackConfig, FragmentIndexEntry, FragmentSample,
+};
 use flux_protocol::EncodedAudioPacket;
+
+/// Metadata returned with each flushed `moof+mdat` fragment so recorders can build
+/// an exact ISO-BMFF `mfra` random-access seek table and duration headers.
+pub struct FlushedFragment {
+    pub bytes: Vec<u8>,
+    pub video_start_ms: u64,
+    pub video_duration_ms: u64,
+    pub audio_duration_samples: u64,
+}
+
+/// Crash-safe continuous fMP4 writer that stays valid mid-recording and writes
+/// full duration metadata (`mvhd`/`tkhd`/`mdhd`/`mehd`) + `mfra`/`tfra` random-access
+/// seek index when finalized so Windows Media Player / Movies & TV / VLC / Chrome
+/// seek instantaneously (±10s / ±30s / scrubber).
+pub struct ContinuousRecorder {
+    path: PathBuf,
+    writer: BufWriter<File>,
+    init_segment: Vec<u8>,
+    bytes_written: u64,
+    video_duration_ms: u64,
+    audio_duration_samples: u64,
+    base_video_dt: Option<u64>,
+    base_audio_dt: Option<u64>,
+    entries: Vec<FragmentIndexEntry>,
+    finalized: bool,
+}
+
+impl ContinuousRecorder {
+    pub fn write_fragment(&mut self, frag: &FlushedFragment) -> Result<()> {
+        let moof_offset = self.bytes_written;
+        let v_base = *self.base_video_dt.get_or_insert_with(|| {
+            read_fragment_video_decode_time(&frag.bytes).unwrap_or(frag.video_start_ms)
+        });
+        let a_base = *self.base_audio_dt.get_or_insert_with(|| {
+            read_fragment_decode_time(&frag.bytes, 2).unwrap_or(0)
+        });
+        if v_base > 0 || a_base > 0 {
+            let mut rebased = frag.bytes.clone();
+            rebase_fragment_decode_time(&mut rebased, 1, v_base);
+            rebase_fragment_decode_time(&mut rebased, 2, a_base);
+            self.writer.write_all(&rebased)?;
+            self.bytes_written += rebased.len() as u64;
+        } else {
+            self.writer.write_all(&frag.bytes)?;
+            self.bytes_written += frag.bytes.len() as u64;
+        }
+        self.writer.flush()?;
+        self.video_duration_ms += frag.video_duration_ms;
+        self.audio_duration_samples += frag.audio_duration_samples;
+        self.entries.push(FragmentIndexEntry {
+            time: frag.video_start_ms.saturating_sub(v_base),
+            moof_offset,
+        });
+        Ok(())
+    }
+
+    pub fn finalize(mut self) -> Result<()> {
+        if self.finalized {
+            return Ok(());
+        }
+        self.finalized = true;
+        // Append mfra/tfra random-access seek index at end of file (zero media rewrite)
+        if !self.entries.is_empty() {
+            let mfra = build_mfra_box(1, &self.entries);
+            self.writer.write_all(&mfra)?;
+        }
+        self.writer.flush()?;
+        drop(self.writer);
+
+        // Patch fixed-size mvhd/tkhd/mdhd/mehd duration fields in-place at offset 0
+        if self.video_duration_ms > 0 && !self.init_segment.is_empty() {
+            patch_init_segment_durations(
+                &mut self.init_segment,
+                self.video_duration_ms,
+                self.audio_duration_samples,
+            );
+            let mut rw = OpenOptions::new().read(true).write(true).open(&self.path)?;
+            rw.seek(SeekFrom::Start(0))?;
+            rw.write_all(&self.init_segment)?;
+            rw.flush()?;
+        }
+        Ok(())
+    }
+}
 
 /// Snapshot passed to a background thread so `save_replay_clip` disk I/O never stalls capture.
 pub struct ReplaySnapshot {
@@ -22,25 +110,63 @@ pub struct ReplaySnapshot {
 }
 
 impl ReplaySnapshot {
-    /// Stitches `[ftyp + moov]` + all pinned `moof+mdat` fragments into a playable MP4.
+    /// Stitches `[ftyp + moov]` + all pinned `moof+mdat` fragments into a playable MP4
+    /// with patched duration headers and an appended `mfra`/`tfra` random-access seek index.
     /// Releases fragment pins automatically when done (even on error).
-    pub fn write_clip(self) -> Result<PathBuf> {
+    pub fn write_clip(mut self) -> Result<PathBuf> {
         let mut out = BufWriter::with_capacity(512 * 1024, File::create(&self.output_path)?);
+        let init_len = self.init_segment.len() as u64;
         out.write_all(&self.init_segment)?;
 
-        let mut copy_buf = vec![0u8; 256 * 1024];
+        let mut offset = init_len;
+        let mut entries = Vec::with_capacity(self.fragment_paths.len());
+        let mut total_v_dur = 0u64;
+        let mut total_a_dur = 0u64;
+        let mut base_v_dt: Option<u64> = None;
+        let mut base_a_dt: Option<u64> = None;
+        let mut frag_buf = Vec::with_capacity(512 * 1024);
+
         for frag_path in &self.fragment_paths {
             if let Ok(mut f) = File::open(frag_path) {
-                loop {
-                    let n = f.read(&mut copy_buf)?;
-                    if n == 0 {
-                        break;
+                frag_buf.clear();
+                if f.read_to_end(&mut frag_buf).is_ok() && !frag_buf.is_empty() {
+                    let raw_dt = read_fragment_video_decode_time(&frag_buf).unwrap_or(total_v_dur);
+                    let vb = *base_v_dt.get_or_insert(raw_dt);
+                    let ab = *base_a_dt.get_or_insert_with(|| {
+                        read_fragment_decode_time(&frag_buf, 2).unwrap_or(0)
+                    });
+                    if vb > 0 || ab > 0 {
+                        rebase_fragment_decode_time(&mut frag_buf, 1, vb);
+                        rebase_fragment_decode_time(&mut frag_buf, 2, ab);
                     }
-                    out.write_all(&copy_buf[..n])?;
+                    let (vd, ad) = sum_fragment_durations(&frag_buf);
+                    entries.push(FragmentIndexEntry {
+                        time: raw_dt.saturating_sub(vb),
+                        moof_offset: offset,
+                    });
+                    out.write_all(&frag_buf)?;
+                    offset += frag_buf.len() as u64;
+                    total_v_dur += vd;
+                    total_a_dur += ad;
                 }
             }
         }
+
+        if !entries.is_empty() {
+            let mfra = build_mfra_box(1, &entries);
+            out.write_all(&mfra)?;
+        }
         out.flush()?;
+        drop(out);
+
+        if total_v_dur > 0 && !self.init_segment.is_empty() {
+            patch_init_segment_durations(&mut self.init_segment, total_v_dur, total_a_dur);
+            if let Ok(mut rw) = OpenOptions::new().read(true).write(true).open(&self.output_path) {
+                let _ = rw.seek(SeekFrom::Start(0));
+                let _ = rw.write_all(&self.init_segment);
+                let _ = rw.flush();
+            }
+        }
         Ok(self.output_path.clone())
     }
 }
@@ -220,13 +346,15 @@ impl NativeFmp4Ring {
     }
 
     /// Pushes a compressed NVENC frame. Returns the freshly flushed `moof+mdat` fragment
-    /// bytes whenever a GOP boundary completes so continuous recording can append them directly.
-    /// Uses real wall-clock PTS deltas for sample durations so recordings always play at 1.0x speed.
-    pub fn push_packet(&mut self, pkt: &EncodedPacket, write_to_ring: bool) -> Result<Option<Vec<u8>>> {
+    /// bytes + timing metadata whenever a GOP boundary completes so continuous recording can
+    /// append them and build a full `mfra` seek index.
+    /// Uses real wall-clock PTS deltas for sample durations (no 2s cap!) so video never drifts
+    /// behind audio during loading screens, alt-tabs, or static frames.
+    pub fn push_packet(&mut self, pkt: &EncodedPacket, write_to_ring: bool) -> Result<Option<FlushedFragment>> {
         // Patch the previous sample's duration using the true elapsed PTS delta
         // before potentially flushing its GOP fragment.
         if let Some(prev_pts) = self.prev_pkt_pts_ms {
-            let delta = pkt.pts_ms.saturating_sub(prev_pts).clamp(1, 2000) as u32;
+            let delta = pkt.pts_ms.saturating_sub(prev_pts).clamp(1, 60_000) as u32;
             if let Some(last) = self.pending_samples.last_mut() {
                 last.duration = delta;
             }
@@ -252,11 +380,12 @@ impl NativeFmp4Ring {
         Ok(flushed)
     }
 
-    pub fn flush_fragment(&mut self, write_to_ring: bool) -> Result<Option<Vec<u8>>> {
+    pub fn flush_fragment(&mut self, write_to_ring: bool) -> Result<Option<FlushedFragment>> {
         if self.pending_samples.is_empty() {
             return Ok(None);
         }
 
+        let video_start_ms = self.base_decode_time;
         self.seq_number += 1;
         let frag_bytes = build_media_fragment(
             self.seq_number,
@@ -292,7 +421,12 @@ impl NativeFmp4Ring {
         self.pending_mdat.clear();
         self.pending_audio_samples.clear();
         self.pending_audio_mdat.clear();
-        Ok(Some(frag_bytes))
+        Ok(Some(FlushedFragment {
+            bytes: frag_bytes,
+            video_start_ms,
+            video_duration_ms: total_dur,
+            audio_duration_samples: total_audio_dur,
+        }))
     }
 
     /// Resets the muxer for a new capture resolution (flushes nothing — caller should flush first).
@@ -323,7 +457,7 @@ impl NativeFmp4Ring {
     /// on a background worker thread without blocking the capture/encode loop.
     /// Returns `(ReplaySnapshot, flushed_fragment_bytes)` so an active continuous recording
     /// can append the freshly flushed GOP fragment immediately.
-    pub fn prepare_replay_snapshot(&mut self) -> Result<(ReplaySnapshot, Option<Vec<u8>>)> {
+    pub fn prepare_replay_snapshot(&mut self) -> Result<(ReplaySnapshot, Option<FlushedFragment>)> {
         let flushed = self.flush_fragment(true)?;
 
         let init_segment = self
@@ -359,23 +493,100 @@ impl NativeFmp4Ring {
 
     /// Synchronous convenience wrapper around `prepare_replay_snapshot` + `write_clip`.
     #[allow(dead_code)]
-    pub fn save_replay_clip(&mut self) -> Result<(PathBuf, Option<Vec<u8>>)> {
+    pub fn save_replay_clip(&mut self) -> Result<(PathBuf, Option<FlushedFragment>)> {
         let (snap, flushed) = self.prepare_replay_snapshot()?;
         let path = snap.write_clip()?;
         Ok((path, flushed))
     }
 
-    /// Opens a continuous crash-safe fMP4 recording file on disk.
-    pub fn start_continuous_recording(&self, path: &Path) -> Result<BufWriter<File>> {
+    /// Opens a continuous crash-safe fMP4 recording file with duration patching & `mfra` seek index.
+    pub fn start_continuous_recording(&self, path: &Path) -> Result<ContinuousRecorder> {
         let init = self
             .init_segment
             .as_ref()
-            .context("Waiting for first NVENC keyframe (SPS/PPS)")?;
+            .context("Waiting for first NVENC keyframe (SPS/PPS)")?
+            .clone();
         let mut w = BufWriter::with_capacity(512 * 1024, File::create(path)?);
-        w.write_all(init)?;
+        w.write_all(&init)?;
         w.flush()?;
-        Ok(w)
+        let bytes_written = init.len() as u64;
+        Ok(ContinuousRecorder {
+            path: path.to_path_buf(),
+            writer: w,
+            init_segment: init,
+            bytes_written,
+            video_duration_ms: 0,
+            audio_duration_samples: 0,
+            base_video_dt: None,
+            base_audio_dt: None,
+            entries: Vec::with_capacity(256),
+            finalized: false,
+        })
     }
+}
+
+/// Sums Track 1 (video ms) and Track 2 (audio samples) durations inside a `moof+mdat` fragment.
+fn sum_fragment_durations(frag: &[u8]) -> (u64, u64) {
+    if frag.len() < 16 || &frag[4..8] != b"moof" {
+        return (0, 0);
+    }
+    let moof_size = u32::from_be_bytes([frag[0], frag[1], frag[2], frag[3]]) as usize;
+    let moof = &frag[8..moof_size.min(frag.len())];
+    let (mut v_dur, mut a_dur) = (0u64, 0u64);
+    let mut pos = 0usize;
+    while pos + 8 <= moof.len() {
+        let bsz = u32::from_be_bytes([moof[pos], moof[pos + 1], moof[pos + 2], moof[pos + 3]]) as usize;
+        if bsz < 8 || pos + bsz > moof.len() {
+            break;
+        }
+        if &moof[pos + 4..pos + 8] == b"traf" {
+            let traf = &moof[pos + 8..pos + bsz];
+            let mut tp = 0usize;
+            let mut tid = 0u32;
+            while tp + 8 <= traf.len() {
+                let tsz = u32::from_be_bytes([traf[tp], traf[tp + 1], traf[tp + 2], traf[tp + 3]]) as usize;
+                if tsz < 8 || tp + tsz > traf.len() {
+                    break;
+                }
+                let tag = &traf[tp + 4..tp + 8];
+                if tag == b"tfhd" && tsz >= 16 {
+                    tid = u32::from_be_bytes([traf[tp + 12], traf[tp + 13], traf[tp + 14], traf[tp + 15]]);
+                } else if tag == b"trun" && tsz >= 16 {
+                    let flags = ((traf[tp + 9] as u32) << 16) | ((traf[tp + 10] as u32) << 8) | (traf[tp + 11] as u32);
+                    let count = u32::from_be_bytes([traf[tp + 12], traf[tp + 13], traf[tp + 14], traf[tp + 15]]) as usize;
+                    let has_data_offset = (flags & 0x000001) != 0;
+                    let has_first_flags = (flags & 0x000004) != 0;
+                    let has_dur = (flags & 0x000100) != 0;
+                    let has_size = (flags & 0x000200) != 0;
+                    let has_sflags = (flags & 0x000400) != 0;
+                    let has_cto = (flags & 0x000800) != 0;
+                    let mut ep = tp + 16 + if has_data_offset { 4 } else { 0 } + if has_first_flags { 4 } else { 0 };
+                    let entry_sz = (if has_dur { 4 } else { 0 })
+                        + (if has_size { 4 } else { 0 })
+                        + (if has_sflags { 4 } else { 0 })
+                        + (if has_cto { 4 } else { 0 });
+                    if has_dur {
+                        let mut sum = 0u64;
+                        for _ in 0..count {
+                            if ep + 4 > tp + tsz {
+                                break;
+                            }
+                            sum += u32::from_be_bytes([traf[ep], traf[ep + 1], traf[ep + 2], traf[ep + 3]]) as u64;
+                            ep += entry_sz;
+                        }
+                        if tid == 1 {
+                            v_dur += sum;
+                        } else if tid == 2 {
+                            a_dur += sum;
+                        }
+                    }
+                }
+                tp += tsz;
+            }
+        }
+        pos += bsz;
+    }
+    (v_dur, a_dur)
 }
 
 #[cfg(test)]

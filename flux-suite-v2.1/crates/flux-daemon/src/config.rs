@@ -328,7 +328,14 @@ impl AppConfig {
         for t in &mut on_disk.stream_targets {
             t.stream_key = crate::secrets::protect_secret(&t.stream_key)?;
         }
-        fs::write(&path, serde_json::to_string_pretty(&on_disk)?)?;
+        let data = serde_json::to_string_pretty(&on_disk)?;
+        // Atomic write so a sudden crash/power loss can never leave a half-written config.
+        let tmp_path = path.with_extension("json.tmp");
+        fs::write(&tmp_path, &data)?;
+        if fs::rename(&tmp_path, &path).is_err() {
+            fs::write(&path, &data)?;
+            let _ = fs::remove_file(&tmp_path);
+        }
         Ok(())
     }
 

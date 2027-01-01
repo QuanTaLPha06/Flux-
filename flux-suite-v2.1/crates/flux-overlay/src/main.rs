@@ -918,7 +918,7 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
             draw_btn(mem_dc, &mut hits, ButtonId::SaveReplay, RECT { left: s(8, dpi), top: y, right: s(126, dpi), bottom: y + h }, "Save Replay", COL_GREEN, COL_GREEN_HOVER, hover, rad);
             draw_btn(mem_dc, &mut hits, ButtonId::ToggleRec, RECT { left: s(134, dpi), top: y, right: s(236, dpi), bottom: y + h }, if rec { "Stop Rec" } else { "Record" }, if rec { COL_RED } else { COL_BTN }, if rec { COL_RED_HOVER } else { COL_BTN_HOVER }, hover, rad);
             draw_btn(mem_dc, &mut hits, ButtonId::ToggleLive, RECT { left: s(244, dpi), top: y, right: s(350, dpi), bottom: y + h }, if live { "Stop Live" } else { "Go Live" }, if live { COL_RED } else { COL_BTN }, if live { COL_RED_HOVER } else { COL_BTN_HOVER }, hover, rad);
-            draw_btn(mem_dc, &mut hits, ButtonId::ToggleMic, RECT { left: s(358, dpi), top: y, right: s(468, dpi), bottom: y + h }, if mic_m { "Mic: MUTED" } else { "Mic: ON" }, if mic_m { COL_RED } else { COL_BTN }, if mic_m { COL_RED_HOVER } else { COL_BTN_HOVER }, hover, rad);
+            draw_btn(mem_dc, &mut hits, ButtonId::ToggleMic, RECT { left: s(358, dpi), top: y, right: s(468, dpi), bottom: y + h }, if mic_m { "Mic: MUTED" } else { "Mic: SOON" }, COL_BTN, COL_BTN_HOVER, hover, rad);
             draw_btn(mem_dc, &mut hits, ButtonId::SwitchMode(UiMode::Studio), RECT { left: s(476, dpi), top: y, right: s(608, dpi), bottom: y + h }, "Open Studio", COL_BLUE, COL_BLUE_HOVER, hover, rad);
             draw_btn(mem_dc, &mut hits, ButtonId::Close, RECT { left: s(616, dpi), top: y, right: cw - s(8, dpi), bottom: y + h }, "Esc", COL_BTN, COL_BTN_HOVER, hover, rad);
         }
@@ -1576,7 +1576,7 @@ unsafe fn paint_all(hwnd: HWND, hdc_screen: HDC) {
                     SelectObject(mem_dc, f_md);
                     draw_text(mem_dc, RECT { left: r.left + s(10, dpi), top: r.top + s(4, dpi), right: r.right - s(76, dpi), bottom: r.top + s(30, dpi) }, lbl, COL_TEXT, DT_LEFT);
                     SelectObject(mem_dc, f_sm);
-                    draw_text(mem_dc, RECT { left: r.right - s(76, dpi), top: r.top + s(4, dpi), right: r.right - s(10, dpi), bottom: r.top + s(30, dpi) }, if muted { "MUTED" } else if id == ButtonId::ToggleMic { "READY" } else { "LIVE" }, if muted { COL_RED } else { 0x0080E890 }, DT_RIGHT);
+                    draw_text(mem_dc, RECT { left: r.right - s(92, dpi), top: r.top + s(4, dpi), right: r.right - s(10, dpi), bottom: r.top + s(30, dpi) }, if id == ButtonId::ToggleMic { "SOON" } else if muted { "MUTED" } else { "LIVE" }, if id == ButtonId::ToggleMic { COL_MUTED } else if muted { COL_RED } else { 0x0080E890 }, DT_RIGHT);
                     let meter_r = RECT { left: r.left + s(10, dpi), top: r.bottom - s(20, dpi), right: r.right - s(10, dpi), bottom: r.bottom - s(8, dpi) };
                     draw_audio_meter(mem_dc, meter_r, lvl, muted, s(2, dpi));
                     hits.push(HitBox { id, rect: r });

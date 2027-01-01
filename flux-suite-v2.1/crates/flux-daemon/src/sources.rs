@@ -7,6 +7,7 @@
 use flux_protocol::EnumeratedSources;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{BOOL, HWND, LPARAM, TRUE};
+use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1};
 use windows::Win32::Media::Audio::{
     eCapture, eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
@@ -35,6 +36,21 @@ pub fn list_available_sources() -> EnumeratedSources {
         audio_outputs: enumerate_audio_devices(true),
         audio_inputs: enumerate_audio_devices(false),
     }
+}
+
+pub fn display_count() -> u32 {
+    unsafe {
+        if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
+            if let Ok(adapter) = factory.EnumAdapters1(0) {
+                let mut i = 0u32;
+                while adapter.EnumOutputs(i).is_ok() {
+                    i += 1;
+                }
+                return i;
+            }
+        }
+    }
+    0
 }
 
 fn enumerate_displays() -> Vec<String> {
@@ -70,6 +86,19 @@ fn enumerate_windows() -> Vec<String> {
         }
         let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return TRUE;
+        }
+        // Skip hidden cloaked UWP background windows (Store, Calculator, Weather, Widgets).
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            &mut cloaked as *mut u32 as *mut _,
+            std::mem::size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
             return TRUE;
         }
         let len = GetWindowTextLengthW(hwnd);

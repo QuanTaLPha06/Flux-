@@ -118,22 +118,30 @@ fn write_rtmp_message(
     chunk_size: usize,
 ) -> Result<()> {
     let len = payload.len() as u32;
+    let use_ext_ts = ts_ms >= 0x00FF_FFFF;
+    let ts_hdr = if use_ext_ts { 0x00FF_FFFF } else { ts_ms };
     let mut hdr = [0u8; 12];
     hdr[0] = csid; // fmt=0
-    hdr[1] = ((ts_ms >> 16) & 0xFF) as u8;
-    hdr[2] = ((ts_ms >> 8) & 0xFF) as u8;
-    hdr[3] = (ts_ms & 0xFF) as u8;
+    hdr[1] = ((ts_hdr >> 16) & 0xFF) as u8;
+    hdr[2] = ((ts_hdr >> 8) & 0xFF) as u8;
+    hdr[3] = (ts_hdr & 0xFF) as u8;
     hdr[4] = ((len >> 16) & 0xFF) as u8;
     hdr[5] = ((len >> 8) & 0xFF) as u8;
     hdr[6] = (len & 0xFF) as u8;
     hdr[7] = msg_type;
     hdr[8..12].copy_from_slice(&msg_stream_id.to_le_bytes());
     stream.write_all(&hdr)?;
+    if use_ext_ts {
+        stream.write_all(&ts_ms.to_be_bytes())?;
+    }
 
     let mut offset = 0;
     while offset < payload.len() {
         if offset > 0 {
             stream.write_all(&[0xC0 | csid])?;
+            if use_ext_ts {
+                stream.write_all(&ts_ms.to_be_bytes())?;
+            }
         }
         let end = (offset + chunk_size).min(payload.len());
         stream.write_all(&payload[offset..end])?;

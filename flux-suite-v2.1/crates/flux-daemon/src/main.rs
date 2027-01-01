@@ -18,11 +18,9 @@ mod youtube_oauth;
 use anyhow::Result;
 use chrono::Local;
 use crossbeam_channel::{bounded, Receiver, Sender};
-use flux_muxer::NativeFmp4Ring;
+use flux_muxer::{ContinuousRecorder, NativeFmp4Ring};
 use flux_protocol::DaemonStateSnapshot;
 use flux_stream::MultistreamHub;
-use std::fs::File;
-use std::io::{BufWriter, Write};
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
@@ -321,7 +319,7 @@ fn run_spike_free_pipeline(
     let mut audio_synced = false;
     let mut overlay_ctrl = OverlayProcessController::new();
     let mut cpu_meter = telemetry::ProcessCpuMeter::new();
-    let mut continuous_file: Option<BufWriter<File>> = None;
+    let mut continuous_file: Option<ContinuousRecorder> = None;
     let mut sps_synced = false;
     let mut pending_start_recording = false;
     let mut pending_resume_recording = false;
@@ -346,6 +344,9 @@ fn run_spike_free_pipeline(
     let pipeline_start = Instant::now();
     let mut next_frame_at = pipeline_start;
     let mut last_telemetry = Instant::now();
+    let mut tel_frames = 0u64;
+    let mut tel_blt_us = 0u64;
+    let mut tel_enc_us = 0u64;
 
     while running.load(Ordering::Relaxed) {
         while let Ok(cmd) = cmd_rx.try_recv() {
@@ -360,9 +361,9 @@ fn run_spike_free_pipeline(
                     } else {
                         match ring.prepare_replay_snapshot() {
                             Ok((snapshot, flushed)) => {
-                                if let Some(frag_bytes) = flushed {
+                                if let Some(ref frag) = flushed {
                                     if let Some(ref mut rec_writer) = continuous_file {
-                                        if let Err(we) = rec_writer.write_all(&frag_bytes).and_then(|_| rec_writer.flush()) {
+                                        if let Err(we) = rec_writer.write_fragment(frag) {
                                             eprintln!("[flux-rec] Disk write error during replay flush: {we:#}");
                                             continuous_file = None;
                                             pending_start_recording = false;
@@ -459,12 +460,15 @@ fn run_spike_free_pipeline(
                         let was_waiting = pending_start_recording && continuous_file.is_none();
                         let mut write_err: Option<String> = None;
                         if let Some(mut rec_writer) = continuous_file.take() {
-                            if let Ok(Some(frag_bytes)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
-                                if let Err(we) = rec_writer.write_all(&frag_bytes).and_then(|_| rec_writer.flush()) {
+                            if let Ok(Some(ref frag)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
+                                if let Err(we) = rec_writer.write_fragment(frag) {
                                     write_err = Some(we.to_string());
                                 }
-                            } else {
-                                let _ = rec_writer.flush();
+                            }
+                            if let Err(fe) = rec_writer.finalize() {
+                                if write_err.is_none() {
+                                    write_err = Some(fe.to_string());
+                                }
                             }
                         }
                         pending_start_recording = false;
@@ -670,7 +674,7 @@ fn run_spike_free_pipeline(
                         }
                     }
                     if wgc_capturer.is_none() {
-                        wgc_capturer = crate::capture::wgc::WgcWindowCapturer::new(capturer.d3d_device())
+                        wgc_capturer = crate::capture::wgc::WgcWindowCapturer::new(capturer.d3d_device(), config.fps)
                             .map_err(|e| eprintln!("[flux-wgc] WgcWindowCapturer init failed: {e:#}"))
                             .ok();
                     }
@@ -681,14 +685,25 @@ fn run_spike_free_pipeline(
                     };
                     if let Some(ref mut wgc) = wgc_capturer {
                         match wgc.acquire_gpu_frame(win_label) {
-                            Ok(Some((wgc_tex, sw, sh))) => {
+                            Ok(Some((wgc_frame, wgc_tex, sw, sh))) => {
                                 if p_opt.is_some() {
                                     last_preview_write = Instant::now();
                                 }
-                                match capturer.convert_gpu_bgra_to_nv12(&wgc_tex, sw, sh, p_opt) {
+                                let t_blt = Instant::now();
+                                let blt_out = capturer.convert_gpu_bgra_to_nv12(&wgc_tex, sw, sh, p_opt);
+                                tel_blt_us += t_blt.elapsed().as_micros() as u64;
+                                // Explicitly drop WGC frame now that VideoProcessorBlt finished.
+                                drop(wgc_frame);
+                                match blt_out {
                                     Ok(Some(nv12_frame)) => {
-                                        match encoder.encode_nv12_frame(&nv12_frame, pts_ms) {
-                                            Ok(packets) => Some(packets),
+                                        let t_enc = Instant::now();
+                                        let enc_out = encoder.encode_nv12_frame(&nv12_frame, pts_ms);
+                                        tel_enc_us += t_enc.elapsed().as_micros() as u64;
+                                        match enc_out {
+                                            Ok(packets) => {
+                                                tel_frames += 1;
+                                                Some(packets)
+                                            }
                                             Err(e) => {
                                                 eprintln!("[flux-enc] wgc encode error: {e:#}");
                                                 None
@@ -770,11 +785,18 @@ fn run_spike_free_pipeline(
                 if p_opt.is_some() {
                     last_preview_write = Instant::now();
                 }
-                match capturer.acquire_nv12_gpu_frame(frame_budget_ms, p_opt) {
+                let t_blt = Instant::now();
+                let dxgi_out = capturer.acquire_nv12_gpu_frame(frame_budget_ms, p_opt);
+                tel_blt_us += t_blt.elapsed().as_micros() as u64;
+                match dxgi_out {
                 Ok(Some(nv12_frame)) => {
-                    match encoder.encode_nv12_frame(&nv12_frame, pts_ms) {
+                    let t_enc = Instant::now();
+                    let enc_out = encoder.encode_nv12_frame(&nv12_frame, pts_ms);
+                    tel_enc_us += t_enc.elapsed().as_micros() as u64;
+                    match enc_out {
                         Ok(packets) => {
                             capturer.release_frame();
+                            tel_frames += 1;
                             recover_backoff_ms = 250;
                             consecutive_reacquire_errs = 0;
                             if awaiting_post_rebuild_frame && !packets.is_empty() {
@@ -912,14 +934,11 @@ fn run_spike_free_pipeline(
                 }
 
                 // Finalize any active continuous recording before resetting the ring
-                if continuous_file.is_some() {
-                    if let Ok(Some(frag_bytes)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
-                        if let Some(ref mut rec_writer) = continuous_file {
-                            let _ = rec_writer.write_all(&frag_bytes);
-                            let _ = rec_writer.flush();
-                        }
+                if let Some(mut rec_writer) = continuous_file.take() {
+                    if let Ok(Some(ref frag)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
+                        let _ = rec_writer.write_fragment(frag);
                     }
-                    continuous_file = None;
+                    let _ = rec_writer.finalize();
                     pending_resume_recording = true;
                     println!("[flux-rec] Finalized previous recording segment for pipeline rebuild.");
                 }
@@ -1037,9 +1056,9 @@ fn run_spike_free_pipeline(
 
                 for pkt in &packets {
                     if rep_on || rec_on {
-                        if let Ok(Some(frag_bytes)) = ring.push_packet(pkt, rep_on) {
+                        if let Ok(Some(ref frag)) = ring.push_packet(pkt, rep_on) {
                             if let Some(ref mut rec_writer) = continuous_file {
-                                if let Err(we) = rec_writer.write_all(&frag_bytes).and_then(|_| rec_writer.flush()) {
+                                if let Err(we) = rec_writer.write_fragment(frag) {
                                     eprintln!("[flux-rec] Disk write error: {we:#}");
                                     continuous_file = None;
                                     pending_start_recording = false;
@@ -1106,19 +1125,26 @@ fn run_spike_free_pipeline(
             let free_gb = telemetry::get_free_disk_gb(&config.output_dir());
             let (submitted, released) = encoder.ring_sync_stats();
             let ring_skips = capturer.ring_full_skips();
+            let elapsed_s = last_telemetry.elapsed().as_secs_f64().max(0.001);
+            let avg_blt_ms = if tel_frames > 0 { (tel_blt_us as f64 / tel_frames as f64) / 1000.0 } else { 0.0 };
+            let avg_enc_ms = if tel_frames > 0 { (tel_enc_us as f64 / tel_frames as f64) / 1000.0 } else { 0.0 };
+            let enc_fps = tel_frames as f64 / elapsed_s;
             println!(
-                "[flux-telemetry] cpu={cpu_pct:.2}% ws={ws_mb:.1}MB priv={priv_mb:.1}MB slots_sub={submitted} slots_rel={released} in_flight={} ring_skips={ring_skips} ring_frags={}",
+                "[flux-telemetry] cpu={cpu_pct:.2}% ws={ws_mb:.1}MB priv={priv_mb:.1}MB fps={enc_fps:.1} blt={avg_blt_ms:.2}ms enc={avg_enc_ms:.2}ms slots_sub={submitted} slots_rel={released} in_flight={} ring_skips={ring_skips} ring_frags={}",
                 submitted.saturating_sub(released),
                 ring.fragment_count()
             );
+            tel_frames = 0;
+            tel_blt_us = 0;
+            tel_enc_us = 0;
 
             // Disk guard: auto-pause recording if free disk drops below threshold
             if free_gb > 0.0 && free_gb < config.min_free_disk_gb && recording_active.load(Ordering::Relaxed) {
                 if let Some(mut rec_writer) = continuous_file.take() {
-                    if let Ok(Some(frag_bytes)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
-                        let _ = rec_writer.write_all(&frag_bytes);
-                        let _ = rec_writer.flush();
+                    if let Ok(Some(ref frag)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
+                        let _ = rec_writer.write_fragment(frag);
                     }
+                    let _ = rec_writer.finalize();
                 }
                 pending_start_recording = false;
                 pending_resume_recording = false;
@@ -1151,7 +1177,12 @@ fn run_spike_free_pipeline(
         }
     }
 
-    drop(continuous_file);
+    if let Some(mut rec_writer) = continuous_file.take() {
+        if let Ok(Some(ref frag)) = ring.flush_fragment(replay_enabled.load(Ordering::Relaxed)) {
+            let _ = rec_writer.write_fragment(frag);
+        }
+        let _ = rec_writer.finalize();
+    }
     for h in stitch_handles {
         let _ = h.join();
     }
